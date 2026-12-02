@@ -6,6 +6,7 @@ import {
   compactCodeExcerpt,
   compactCommandExcerpt,
   sanitizeNeutralText,
+  sanitizeZone1DirectiveText,
   stripRegexLinear,
   truncateAtWordBoundary,
 } from "./excerpt.ts";
@@ -64,10 +65,39 @@ const EDGE_REVERSE_WEIGHT: Record<string, number> = {
   conflicts_with: 0.65,
 };
 
+function isZone1Tier(tier: GraphNode["tier"]): boolean {
+  return tier === "pinned_prefix" || tier === "stable_frame";
+}
+
 function selectLodBody(node: GraphNode, lod: LodLevel): string {
-  if (lod === "full") return node.content;
-  if (lod === "summary") return node.summary;
-  return node.stub;
+  const raw = lod === "full" ? node.content : lod === "summary" ? node.summary : node.stub;
+  if (!isZone1Tier(node.tier)) {
+    return raw;
+  }
+
+  if (lod === "stub") {
+    const stubMatch = /^(\[stub\s+[^\]\n]+\]:[ \t]*)(.*)$/s.exec(raw);
+    if (stubMatch) {
+      const prefix = stubMatch[1]!;
+      const cleanedHead = sanitizeZone1DirectiveText(stubMatch[2]!);
+      if (cleanedHead) {
+        return `${prefix}${cleanedHead}`;
+      }
+      const fallbackSource =
+        sanitizeZone1DirectiveText(node.summary) || sanitizeZone1DirectiveText(node.content);
+      const headline = fallbackSource.replace(/\s+/g, " ").trim().slice(0, 88);
+      return headline ? `${prefix}${headline}` : "";
+    }
+  }
+
+  const cleaned = sanitizeZone1DirectiveText(raw);
+  if (cleaned || lod === "full") {
+    return cleaned;
+  }
+
+  const fullCleaned = sanitizeZone1DirectiveText(node.content);
+  if (!fullCleaned) return "";
+  return truncateAtWordBoundary(fullCleaned.replace(/\s+/g, " ").trim(), 260);
 }
 
 /**
@@ -724,11 +754,14 @@ function compileCompactMarkdown(args: CompactMarkdownBuildArgs): CompileResult {
   let zone1UsedChars = 0;
 
   for (const n of zone1Candidates) {
+    const body = collapseNewlinesToSpace(
+      sanitizeZone1DirectiveText(cleanCompactFragment(n.content)),
+    );
+    if (!body) continue;
     const prefix = `- [${n.kind}]: `;
     const sep = zone1Entries.length > 0 ? 1 : 0;
     const rem = zone1CharCap - zone1UsedChars - sep;
     if (rem <= prefix.length + 4) break;
-    const body = collapseNewlinesToSpace(cleanCompactFragment(n.content));
     const fitted = truncateAtWordBoundary(body, rem - prefix.length);
     if (!fitted) break;
     const line = `${prefix}${fitted}`;
@@ -1502,8 +1535,10 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
   const zone1Candidates: GraphNode[] = [];
   const zone2Candidates: GraphNode[] = [];
   for (const n of activeNodes) {
-    if (n.tier === "pinned_prefix" || n.tier === "stable_frame") {
-      zone1Candidates.push(n);
+    if (isZone1Tier(n.tier)) {
+      if (sanitizeZone1DirectiveText(n.content).length > 0) {
+        zone1Candidates.push(n);
+      }
     } else {
       zone2Candidates.push(n);
     }

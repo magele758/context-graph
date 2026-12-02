@@ -1146,3 +1146,1016 @@ export function compactCommandExcerpt(
   const single = primaryDiag ?? primaryFrame ?? primaryHeader ?? workingLines[0]!;
   return truncateAtWordBoundary(single, cap);
 }
+
+// ---------------------------------------------------------------------------
+// Zone 1 Historical Interactive Directive Sanitizer (strictly O(N), zero ReDoS)
+// ---------------------------------------------------------------------------
+
+const SWITCH_TARGET_LABEL: Record<string, string> = {
+  任务: "Task",
+  task: "Task",
+  项目: "Project",
+  project: "Project",
+  模式: "Mode",
+  mode: "Mode",
+  工作流: "Workflow",
+  workflow: "Workflow",
+  阶段: "Stage",
+  stage: "Stage",
+  phase: "Phase",
+  场景: "Context",
+  主题: "Context",
+  context: "Context",
+  workspace: "Workspace",
+};
+
+const EN_SWITCH_STOP_NAMES = new Set([
+  "only",
+  "and",
+  "or",
+  "with",
+  "that",
+  "which",
+  "for",
+  "the",
+  "a",
+  "an",
+  "is",
+  "are",
+  "to",
+  "in",
+  "on",
+  "of",
+  "mode",
+  "based",
+  "runner",
+  "queue",
+  "list",
+  "scheduler",
+  "selection",
+  "handler",
+  "manager",
+  "worker",
+  "reply",
+  "respond",
+  "please",
+  "all",
+  "must",
+  "never",
+  "always",
+]);
+
+const EXACT_ACK_TOKEN_RE =
+  /^(?:收到(?:啦|了)?|已收到|明白(?:了)?|已明白|了解(?:了)?|已了解|知道了|知悉|已知悉|确认(?:收到)?|已确认|好的|已记住|记住了|已记录|已更新|已纠正|已切换|已进入|切换完成|切换成功|ok|okay|ack|acknowledge(?:d)?|received|understood|got[ \t]+it|noted|confirmed|roger|copy(?:[ \t]+that)?|switched)$/i;
+
+const QUOTED_ACK_PHRASE_START_RE =
+  /^(?:(?:收到|已收到|明白|明白了|了解|了解了|确认|已确认|好的|已记住|已切换|切换完成|已进入)(?:[，,。.!！\s：:]|$)|(?:ok|okay|ack|received|understood|got[ \t]+it|acknowledged|noted|confirmed|roger|copy(?:[ \t]+that)?)(?:[.,!?\s:;-]|$)|(?:switching|switched)[ \t]+to[ \t]+(?:task|project|mode|context|workspace|workflow)\b)/i;
+
+const CHOICE_CONNECTOR_RE = /(?:(?:^|\s)(?:or|and\/or)(?:\s|$)|[\/|]|(?:或|或者|还是))/i;
+
+const THIRD_PARTY_SUBJECT_RE =
+  /^(?:(?:the[ \t]+)?(?:api|endpoint|server|service|function|method|handler|client|user|system|health[ \t]*check|route|webhook|worker|test|script)\b|(?:接口|服务端|服务器|系统|函数|方法|用户|客户端|健康检查|路由))/i;
+
+const EN_NON_ACK_CONDITION_RE = /^(?:if|when|whenever|unless|otherwise|else)\b/i;
+const EN_UNDERSTAND_CONDITION_RE =
+  /^(?:if|when)[ \t]+(?:you[ \t]+)?(?:understand|understood|got[ \t]+it|are[ \t]+clear)\b/i;
+
+const ZH_NON_ACK_CONDITION_RE = /^(?:如果|若|当|一旦|只要|否则)/;
+const ZH_UNDERSTAND_CONDITION_RE = /^(?:如果|若)(?:你)?(?:已经)?(?:明白|理解|清楚|收到|了解)/;
+
+const ZH_PURE_ACK_PHRASE_RE =
+  /^(?:本轮|这一轮|当前轮|此轮|现在|此刻|先|暂时)?(?:请你|请)?(?:仅|只|只需|只需要)?(?:确认收到|确认明白|确认了解|收到即可|明白即可|了解即可|确认即可|记住即可|记下即可|先记住即可|先记下即可)(?:即可|就行|就可以了|就好)?$/;
+
+const ZH_EXPLICIT_TURN_REPLY_RE =
+  /^(?:本轮|这一轮|此轮)(?:请你|请)?(?:仅|只|只需|只需要)(?:回复|回答|回应|输出|说)\S/;
+
+const ZH_COLLOQUIAL_ACK_RE =
+  /^(?:仅|只|只需)?回(?:收到|明白|了解|确认|好的|ok|ack)(?:即可|就行)?$/i;
+
+const ZH_ONLY_REPLY_RE =
+  /^(?:仅|只|只需|只需要|只要|仅仅|只能)(?:需|需要)?(?:回复|回答|回应|输出|返回|说|写|是)[:：\s]*(.+?)(?:即可|就行|就可以了|就好|便好|(?:以|来|表示)?确认)?$/;
+
+const ZH_DIRECT_REPLY_RE =
+  /^(?:回复|回答|回应)[:：\s]*(.+?)(?:即可|就行|就可以了|就好|便好|(?:以|来|表示)?确认)?$/;
+
+const EN_EXPLICIT_TURN_REPLY_RE =
+  /^(?:for|in)[ \t]+this[ \t]+turn(?:[ \t]+only)?[,\s]+(?:please[ \t]+)?(?:(?:only|just)[ \t]+)?(?:reply|respond|say|answer)\b/i;
+
+const EN_ACK_BARE_RE =
+  /^(?:(?:only|just|simply)[ \t]+)?(?:acknowledge(?:[ \t]+(?:receipt|this|understanding|that[ \t]+you[ \t]+understand))?|confirm[ \t]+(?:receipt|understanding|that[ \t]+you[ \t]+understand))(?:[ \t]+(?:only|for[ \t]+now))?$/i;
+
+const EN_ACK_WITH_TARGET_RE =
+  /^(?:(?:only|just|simply)[ \t]+)?(?:acknowledge|confirm)(?:[ \t]+(?:receipt|this|understanding))?[ \t]+(?:with|by[ \t]+(?:replying|responding|saying))[ \t]*:?[ \t]*(.+?)(?:[ \t]+(?:only|for[ \t]+now))?$/i;
+
+const EN_ONLY_BEFORE_VERB_RE =
+  /^(?:only|just|simply)[ \t]+(?:reply|respond|answer|say|output|be)(?:[ \t]+with)?[ \t]*:?[ \t]*(.+?)(?:[ \t]+(?:only|to[ \t]+confirm|for[ \t]+now|please))?$/i;
+
+const EN_ONLY_AFTER_VERB_RE =
+  /^(?:reply|respond|answer|say|be)[ \t]+(?:only|just)(?:[ \t]+with)?[ \t]*:?[ \t]*(.+?)(?:[ \t]+(?:to[ \t]+confirm|for[ \t]+now|please))?$/i;
+
+const EN_DIRECT_REPLY_RE =
+  /^(?:reply|respond|answer)(?:[ \t]+with)?[ \t]*:?[ \t]*(.+?)(?:[ \t]+(?:only|to[ \t]+confirm|for[ \t]+now|please))?$/i;
+
+const ZH_COMPANION_UNDERSTAND_RE =
+  /^(?:如果|若)?(?:你)?(?:已经)?(?:明白|理解|清楚|了解|收到)(?:了)?(?:以上|上述|这些)?(?:内容|信息|规则|约束|要求|设定)?(?:的话)?$/;
+
+const ZH_COMPANION_SUPPRESS_RE =
+  /^(?:本轮|这一轮|当前轮|现在|此刻|先|暂时|暂)?(?:请你|请)?(?:无需|不用|不要|不必|不需要|切勿|勿)(?:做任何|进行任何|给出任何|输出任何|回复任何|添加任何|说任何|回复|输出|说|添加)?(?:额外|其他|其它|多余|别的)?(?:解释|说明|展开|废话|回答|回复|输出|内容|文字|话|执行|开始执行|操作|处理|动作)(?:任何(?:内容|操作|任务|问题)|其他(?:内容|话|文字)|多余(?:内容|说明))?$/;
+
+const ZH_COMPANION_SHORT_RE =
+  /^(?:(?:其他|其它|别的)(?:什么都)?(?:不用|不要|无需)(?:说|回复|回答|输出)|(?:先|暂时|暂)不(?:执行|开始执行|操作|回答问题|回答|回复|展开|解释)|无(?:需|须)(?:额外|其他|多余)?(?:解释|说明|回复|回答|其他内容)|(?:请你|请)?(?:先)?(?:记住|记下)(?:以上|上述|这些|此|该)(?:内容|信息|规则|约束|要求|设定|更新|纠正)?(?:即可|就行)?|(?:谢谢|多谢|感谢)(?:配合)?)$/;
+
+const EN_COMPANION_UNDERSTAND_RE =
+  /^(?:if[ \t]+(?:you[ \t]+)?(?:understand|understood|got[ \t]+it|are[ \t]+clear)(?:[ \t]+(?:this|these|the[ \t]+above|the[ \t]+rules))?|once[ \t]+(?:you[ \t]+)?understood)$/i;
+
+const EN_COMPANION_SUPPRESS_RE =
+  /^(?:(?:for[ \t]+now|first|please)[ \t]+)?(?:do[ \t]+not|don't|no[ \t]+need[ \t]+to)[ \t]+(?:explain|elaborate|execute|act|run|answer|respond|reply|output|say|add)(?:[ \t]+(?:yet|now|anything(?:[ \t]+else)?|any[ \t]+(?:extra|other|additional)[ \t]+(?:text|words|content|explanation)|further|more))?$/i;
+
+const EN_COMPANION_NO_EXTRA_RE =
+  /^(?:(?:no|without)[ \t]+(?:any[ \t]+)?(?:extra[ \t]+|further[ \t]+|additional[ \t]+)?(?:explanation|explanations|commentary|elaboration|other[ \t]+(?:text|words|output|content))(?:[ \t]+needed)?|nothing[ \t]+else|thanks(?:[ \t]+a[ \t]+lot)?|thank[ \t]+you|(?:(?:please|just)[ \t]+)?(?:note|remember|keep)[ \t]+(?:this|these|the[ \t]+above)(?:[ \t]+(?:in[ \t]+mind|for[ \t]+now))?)$/i;
+
+const ABBREVIATIONS_RE = /(?:^|[\s(])(?:e\.g|i\.e|etc|vs|mr|mrs|ms|dr|prof|sr|jr|no|fig|inc|ltd)$/i;
+
+function isAsciiLetterCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiWordCode(code: number): boolean {
+  return isAsciiLetterCode(code) || (code >= 48 && code <= 57) || code === 95;
+}
+
+function isDigitCode(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isCjkCode(code: number): boolean {
+  return code >= 0x4e00 && code <= 0x9fff;
+}
+
+/**
+ * Strictly O(N) balanced quote/parenthesis mask using a difference array so
+ * sentence & clause splitting never cuts inside quoted strings or parens.
+ */
+function computeProtectedMask(line: string): Uint8Array {
+  const n = line.length;
+  const mask = new Uint8Array(n);
+  if (n === 0) return mask;
+
+  const diff = new Int32Array(n + 1);
+  const parenStack: number[] = [];
+  const fullParenStack: number[] = [];
+  const zhQuoteStack: number[] = [];
+  const cornerStack: number[] = [];
+  const doubleCornerStack: number[] = [];
+
+  let openDouble = -1;
+  let openSingle = -1;
+  let openBacktick = -1;
+
+  const markRange = (start: number, end: number) => {
+    diff[start]! += 1;
+    diff[end + 1]! -= 1;
+  };
+
+  for (let i = 0; i < n; i++) {
+    const ch = line[i]!;
+    if (ch === "\\" && i + 1 < n) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      if (openDouble === -1) {
+        openDouble = i;
+      } else {
+        markRange(openDouble, i);
+        openDouble = -1;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      const prevIsLetter = i > 0 && isAsciiLetterCode(line.charCodeAt(i - 1));
+      const nextIsLetter = i + 1 < n && isAsciiLetterCode(line.charCodeAt(i + 1));
+      if (prevIsLetter && nextIsLetter) continue;
+      if (openSingle === -1) {
+        if (i === 0 || !isAsciiWordCode(line.charCodeAt(i - 1))) {
+          openSingle = i;
+        }
+      } else {
+        markRange(openSingle, i);
+        openSingle = -1;
+      }
+      continue;
+    }
+    if (ch === "`") {
+      if (openBacktick === -1) {
+        openBacktick = i;
+      } else {
+        markRange(openBacktick, i);
+        openBacktick = -1;
+      }
+      continue;
+    }
+    if (ch === "(") {
+      parenStack.push(i);
+    } else if (ch === ")" && parenStack.length > 0) {
+      markRange(parenStack.pop()!, i);
+    } else if (ch === "（") {
+      fullParenStack.push(i);
+    } else if (ch === "）" && fullParenStack.length > 0) {
+      markRange(fullParenStack.pop()!, i);
+    } else if (ch === "“") {
+      zhQuoteStack.push(i);
+    } else if (ch === "”" && zhQuoteStack.length > 0) {
+      markRange(zhQuoteStack.pop()!, i);
+    } else if (ch === "「") {
+      cornerStack.push(i);
+    } else if (ch === "」" && cornerStack.length > 0) {
+      markRange(cornerStack.pop()!, i);
+    } else if (ch === "『") {
+      doubleCornerStack.push(i);
+    } else if (ch === "』" && doubleCornerStack.length > 0) {
+      markRange(doubleCornerStack.pop()!, i);
+    }
+  }
+
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    acc += diff[i]!;
+    if (acc > 0) mask[i] = 1;
+  }
+  return mask;
+}
+
+function stripSingleQuoteWrapper(raw: string): { inner: string; quoted: boolean } {
+  const s = raw.trim();
+  if (s.length < 2) return { inner: s, quoted: false };
+  const pairs: ReadonlyArray<readonly [string, string]> = [
+    ['"', '"'],
+    ["'", "'"],
+    ["`", "`"],
+    ["“", "”"],
+    ["「", "」"],
+    ["『", "』"],
+    ["【", "】"],
+  ];
+  for (const [open, close] of pairs) {
+    if (s.startsWith(open) && s.endsWith(close)) {
+      const inner = s.slice(open.length, s.length - close.length);
+      if (!inner.includes(close)) {
+        return { inner: inner.trim(), quoted: true };
+      }
+    }
+  }
+  return { inner: s, quoted: false };
+}
+
+function trimEdgeClausePunct(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[。！？；，,.!?;:\s]+/, "")
+    .replace(/[。！？；，,.!?;:\s]+$/, "")
+    .trim();
+}
+
+function isAckTargetText(raw: string): boolean {
+  const cleaned = raw.trim().replace(/[。！？；，,.!?;:\s]+$/, "").trim();
+  if (!cleaned) return false;
+  const { inner, quoted } = stripSingleQuoteWrapper(cleaned);
+  const norm = inner.replace(/[。！？.!?]+$/, "").trim();
+  if (!norm || norm.length > 80) return false;
+
+  if (CHOICE_CONNECTOR_RE.test(norm)) {
+    return false;
+  }
+  if (EXACT_ACK_TOKEN_RE.test(norm)) {
+    return true;
+  }
+  if (quoted && QUOTED_ACK_PHRASE_START_RE.test(norm)) {
+    return true;
+  }
+  return false;
+}
+
+function isTurnLocalAckClause(clause: string): boolean {
+  const s = trimEdgeClausePunct(clause);
+  if (!s || s.length > 160) return false;
+
+  // Guard against third-party system specs and business conditional rules
+  if (THIRD_PARTY_SUBJECT_RE.test(s)) return false;
+  if (EN_NON_ACK_CONDITION_RE.test(s) && !EN_UNDERSTAND_CONDITION_RE.test(s)) return false;
+  if (ZH_NON_ACK_CONDITION_RE.test(s) && !ZH_UNDERSTAND_CONDITION_RE.test(s)) return false;
+
+  if (ZH_PURE_ACK_PHRASE_RE.test(s)) return true;
+  if (ZH_EXPLICIT_TURN_REPLY_RE.test(s)) return true;
+  if (EN_EXPLICIT_TURN_REPLY_RE.test(s)) return true;
+
+  // Chinese ack clause path
+  let zh = s;
+  zh = zh.replace(
+    /^(?:(?:如果|若)(?:你)?(?:已经)?(?:确认)?(?:明白|理解|清楚|收到|了解)(?:了|后|的话)?|(?:确认)?(?:明白|理解|清楚|收到|了解)(?:了|后)|(?:记住|记下)(?:以上|上述|这些)?(?:内容|信息|规则|约束|要求|设定)?(?:后|即可)?)[，,\s]*/,
+    "",
+  );
+  zh = zh.replace(/^(?:本轮|这一轮|当前轮|此轮|现在|此刻|目前|先|暂时)[，,\s]*/, "");
+  zh = zh.replace(/^(?:请你|请|你)[，,\s]*/, "");
+  zh = zh.replace(/^(?:只需在回复中|仅在回复中|在回复中|回复时|你的回复|回复内容)[，,\s]*/, "");
+  zh = zh.trim();
+
+  if (zh) {
+    if (ZH_PURE_ACK_PHRASE_RE.test(zh)) return true;
+    if (ZH_COLLOQUIAL_ACK_RE.test(zh)) return true;
+    const mOnly = ZH_ONLY_REPLY_RE.exec(zh);
+    if (mOnly && isAckTargetText(mOnly[1]!)) return true;
+    const mDirect = ZH_DIRECT_REPLY_RE.exec(zh);
+    if (mDirect && isAckTargetText(mDirect[1]!)) return true;
+  }
+
+  // English ack clause path
+  let en = s;
+  en = en.replace(
+    /^(?:(?:if|when)[ \t]+(?:you[ \t]+)?(?:understand|understood|got[ \t]+it|are[ \t]+clear)|once[ \t]+(?:you[ \t]+)?understood)[,\s]+/i,
+    "",
+  );
+  en = en.replace(
+    /^(?:(?:for|in)[ \t]+this[ \t]+turn(?:[ \t]+only)?|this[ \t]+turn(?:[ \t]+only)?|for[ \t]+now|now|first)[,\s]+/i,
+    "",
+  );
+  en = en.replace(/^please[ \t]+/i, "");
+  en = en.replace(/^your[ \t]+(?:reply|response|answer)[ \t]+(?:must|should|can|shall)[ \t]+/i, "");
+  en = en.trim();
+
+  if (en) {
+    if (EN_ACK_BARE_RE.test(en)) return true;
+    const mAckWith = EN_ACK_WITH_TARGET_RE.exec(en);
+    if (mAckWith && isAckTargetText(mAckWith[1]!)) return true;
+    const mBefore = EN_ONLY_BEFORE_VERB_RE.exec(en);
+    if (mBefore && isAckTargetText(mBefore[1]!)) return true;
+    const mAfter = EN_ONLY_AFTER_VERB_RE.exec(en);
+    if (mAfter && isAckTargetText(mAfter[1]!)) return true;
+    const mDirect = EN_DIRECT_REPLY_RE.exec(en);
+    if (mDirect && isAckTargetText(mDirect[1]!)) return true;
+  }
+
+  return false;
+}
+
+function isAckCompanionClause(clause: string): boolean {
+  const s = trimEdgeClausePunct(clause);
+  if (!s || s.length > 100) return false;
+  if (THIRD_PARTY_SUBJECT_RE.test(s)) return false;
+  return (
+    ZH_COMPANION_UNDERSTAND_RE.test(s) ||
+    ZH_COMPANION_SUPPRESS_RE.test(s) ||
+    ZH_COMPANION_SHORT_RE.test(s) ||
+    EN_COMPANION_UNDERSTAND_RE.test(s) ||
+    EN_COMPANION_SUPPRESS_RE.test(s) ||
+    EN_COMPANION_NO_EXTRA_RE.test(s)
+  );
+}
+
+interface SwitchRewriteResult {
+  labelHeader: string;
+  remainder: string;
+}
+
+const ZH_SWITCH_LEAD_RE =
+  /^(?:(?:从现在起|从现在开始|现在起|现在开始|接下来|下面|目前|现在)[，,\s]*)?(?:我们)?(?:请你|请)?(?:现在|立即|立刻|马上|先)?(?:切换到|切换至|切换回|切到|切至|转到|转为|进入|开启新|开始新)(?:新|当前)?(任务|项目|模式|场景|阶段|主题|工作流)[:：\s]*/;
+
+const ZH_SWITCH_INVERTED_RE =
+  /^(?:(?:从现在起|从现在开始|现在起|现在开始|接下来|下面|目前|现在)[，,\s]*)?(?:我们)?(?:请你|请)?(?:现在|立即|立刻|马上|先)?(?:切换到|切换至|切换回|切到|切至|转到|转为|进入)[ \t]*(?:[「『“"'【\[]([^」』”"'】\]\r\n]{1,48})[」』”"'】\]]|([A-Za-z0-9][A-Za-z0-9_./-]{0,40}))[ \t]*(任务|项目|模式)/;
+
+const EN_SWITCH_STRONG_RE =
+  /^(?:(?:now|next)[,\s]+)?(?:please[ \t]+|let'?s[ \t]+)?(?:switch(?:ing)?[ \t]+(?:back[ \t]+)?to|transition(?:ing)?[ \t]+to|move[ \t]+to|change[ \t]+to)[ \t]+(?:(?:a|the)[ \t]+)?(?:new[ \t]+)?(task|project|mode|context|workspace|workflow|stage|phase)[: \t]+/i;
+
+const EN_SWITCH_ENTER_RE =
+  /^(?:(?:now|next)[,\s]+)?(?:please[ \t]+|let'?s[ \t]+)?enter(?:ing)?[ \t]+(?:(?:a|the)[ \t]+)?(?:new[ \t]+)?(task|project|mode|context|workspace|workflow|stage|phase)[: \t]+/i;
+
+function extractSwitchName(
+  afterTarget: string,
+  requireProperOrQuotedAscii: boolean,
+): { name: string; consumed: number } | null {
+  if (!afterTarget) return null;
+
+  // 1. Explicitly quoted / bracketed name
+  const quotedMatch = /^[「『“"'【\[]([^」』”"'】\]\r\n]{1,48})[」』”"'】\]]/.exec(afterTarget);
+  if (quotedMatch) {
+    const name = quotedMatch[1]!.trim();
+    if (name.length > 0) {
+      return { name, consumed: quotedMatch[0]!.length };
+    }
+  }
+
+  // 2. ASCII identifier (optionally followed by a short uppercase/numeric suffix like `Atlas 2` or `Phase A`)
+  const asciiMatch =
+    /^([A-Za-z0-9](?:[A-Za-z0-9_./-]{0,39}[A-Za-z0-9])?)(?:([ \t]+)([A-Z0-9](?:[A-Za-z0-9_./-]{0,19}[A-Za-z0-9])?))?/.exec(
+      afterTarget,
+    );
+  if (asciiMatch) {
+    const first = asciiMatch[1]!;
+    const firstLower = first.toLowerCase();
+    if (EN_SWITCH_STOP_NAMES.has(firstLower)) return null;
+    if (requireProperOrQuotedAscii) {
+      const looksProper =
+        (first.charCodeAt(0) >= 65 && first.charCodeAt(0) <= 90) ||
+        /[0-9_-]/.test(first);
+      if (!looksProper) return null;
+    }
+    let name = first;
+    let consumed = first.length;
+    const second = asciiMatch[3];
+    if (second && !EN_SWITCH_STOP_NAMES.has(second.toLowerCase())) {
+      // Only attach a second token when it looks like a code/version suffix (e.g. `2`, `V2`, `A`, `Alpha`)
+      // and is not followed immediately by lowercase prose words like `All responses...`
+      const afterSecondIdx = first.length + (asciiMatch[2]?.length ?? 0) + second.length;
+      const nextSlice = afterTarget.slice(afterSecondIdx);
+      const looksLikeNewSentenceStart = /^[ \t]+[a-z]/.test(nextSlice);
+      if (!looksLikeNewSentenceStart && (/^[0-9]/.test(second) || second.length <= 2)) {
+        name = `${first} ${second}`;
+        consumed = afterSecondIdx;
+      }
+    }
+    return { name, consumed };
+  }
+
+  // 3. Short CJK name ending before punctuation / whitespace / end
+  if (!requireProperOrQuotedAscii) {
+    const cjkMatch =
+      /^([\u4e00-\u9fff][^\s，,。.;；:：!！?？（）()「」『』“”"'…]{0,15})(?=[：:，,。.;；!！?？\s…（(]|$)/.exec(
+        afterTarget,
+      );
+    if (cjkMatch) {
+      const name = cjkMatch[1]!.trim();
+      if (name.length > 0) {
+        return { name, consumed: cjkMatch[0]!.length };
+      }
+    }
+  }
+
+  return null;
+}
+
+function cleanSwitchRemainder(rawRest: string, isChinese: boolean): string {
+  let rest = rawRest.trim();
+  if (!rest) return "";
+  if (isChinese) {
+    // Strip optional trailing type echo / temporal particle right after task name:
+    // e.g. `进入任务 Atlas 模式：...` or `切换到任务 Atlas 后，...`
+    rest = rest.replace(/^(?:模式|阶段|任务|项目)(?=[\s:：，,。.;；—–\-…（）()]|$)/, "").trim();
+    rest = rest.replace(/^(?:之后|后)(?=[\s:：，,。.;；—–\-…]|$)/, "").trim();
+  } else {
+    rest = rest.replace(/^(?:mode|task|project)(?=[\s:,.;—–\-]|$)/i, "").trim();
+  }
+  // Preserve leading parenthetical detail (e.g. `（代号 Alpha）`) intact; strip bare separators
+  rest = rest.replace(/^[\s:：—–\-…,.，、]+/, "").trim();
+  if (isChinese) {
+    rest = rest.replace(/^(?:并且|并|然后)(?=\S)/, "").trim();
+  } else {
+    rest = rest.replace(/^(?:and|then)[ \t]+/i, "").trim();
+  }
+  return rest;
+}
+
+function tryExtractImperativeTaskSwitch(clause: string): SwitchRewriteResult | null {
+  const s = clause.trim();
+  if (!s) return null;
+
+  // 1. Chinese standard order: `切换到任务 Atlas...`
+  const zhLead = ZH_SWITCH_LEAD_RE.exec(s);
+  if (zhLead) {
+    const targetWord = zhLead[1]!;
+    const afterTarget = s.slice(zhLead[0]!.length);
+    const extracted = extractSwitchName(afterTarget, false);
+    if (extracted) {
+      const label = SWITCH_TARGET_LABEL[targetWord] ?? "Task";
+      const rest = cleanSwitchRemainder(afterTarget.slice(extracted.consumed), true);
+      return { labelHeader: `${label}: ${extracted.name}`, remainder: rest };
+    }
+  }
+
+  // 2. Chinese inverted order: `切换到 Atlas 任务...`
+  const zhInv = ZH_SWITCH_INVERTED_RE.exec(s);
+  if (zhInv) {
+    const name = (zhInv[1] ?? zhInv[2] ?? "").trim();
+    const targetWord = zhInv[3]!;
+    if (name) {
+      const label = SWITCH_TARGET_LABEL[targetWord] ?? "Task";
+      const rest = cleanSwitchRemainder(s.slice(zhInv[0]!.length), true);
+      return { labelHeader: `${label}: ${name}`, remainder: rest };
+    }
+  }
+
+  // 3. English strong switch verbs: `Switch to task Atlas...`
+  const enStrong = EN_SWITCH_STRONG_RE.exec(s);
+  if (enStrong) {
+    const targetWord = enStrong[1]!.toLowerCase();
+    const afterTarget = s.slice(enStrong[0]!.length);
+    const extracted = extractSwitchName(afterTarget, false);
+    if (extracted) {
+      const label = SWITCH_TARGET_LABEL[targetWord] ?? "Task";
+      const rest = cleanSwitchRemainder(afterTarget.slice(extracted.consumed), false);
+      return { labelHeader: `${label}: ${extracted.name}`, remainder: rest };
+    }
+  }
+
+  // 4. English `enter task/mode <ProperOrQuotedName>`
+  const enEnter = EN_SWITCH_ENTER_RE.exec(s);
+  if (enEnter) {
+    const targetWord = enEnter[1]!.toLowerCase();
+    const afterTarget = s.slice(enEnter[0]!.length);
+    const extracted = extractSwitchName(afterTarget, true);
+    if (extracted) {
+      const label = SWITCH_TARGET_LABEL[targetWord] ?? "Task";
+      const rest = cleanSwitchRemainder(afterTarget.slice(extracted.consumed), false);
+      return { labelHeader: `${label}: ${extracted.name}`, remainder: rest };
+    }
+  }
+
+  return null;
+}
+
+interface SplitPart {
+  text: string;
+  sep: string;
+  trailingSpace: string;
+}
+
+function splitSentencesProtected(line: string): SplitPart[] {
+  const mask = computeProtectedMask(line);
+  const n = line.length;
+  const parts: SplitPart[] = [];
+  let start = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (mask[i] === 1) continue;
+    const ch = line[i]!;
+    let sepLen = 0;
+
+    if (ch === "。" || ch === "！" || ch === "？" || ch === "；" || ch === ";") {
+      sepLen = 1;
+    } else if (ch === "…") {
+      let j = i;
+      while (j < n && line[j] === "…") j++;
+      sepLen = j - i;
+    } else if (ch === "." && i + 2 < n && line[i + 1] === "." && line[i + 2] === ".") {
+      let j = i;
+      while (j < n && line[j] === ".") j++;
+      sepLen = j - i;
+    } else if (ch === "!" || ch === "?") {
+      const next = i + 1 < n ? line[i + 1]! : "";
+      if (!next || /\s/.test(next) || isCjkCode(next.charCodeAt(0))) {
+        sepLen = 1;
+      }
+    } else if (ch === ".") {
+      const prev = i > 0 ? line[i - 1]! : "";
+      const next = i + 1 < n ? line[i + 1]! : "";
+      const isBoundaryAfter = !next || /\s/.test(next) || isCjkCode(next.charCodeAt(0));
+      if (isBoundaryAfter && prev !== ".") {
+        const beforeText = line.slice(start, i);
+        const isNumberedListPrefix = /^\s*\d+$/.test(beforeText);
+        const isAbbrev = ABBREVIATIONS_RE.test(beforeText);
+        if (!isNumberedListPrefix && !isAbbrev) {
+          sepLen = 1;
+        }
+      }
+    }
+
+    if (sepLen > 0) {
+      const text = line.slice(start, i);
+      const sep = line.slice(i, i + sepLen);
+      let wsEnd = i + sepLen;
+      while (wsEnd < n && (line[wsEnd] === " " || line[wsEnd] === "\t")) wsEnd++;
+      const trailingSpace = line.slice(i + sepLen, wsEnd);
+      parts.push({ text, sep, trailingSpace });
+      start = wsEnd;
+      i = wsEnd - 1;
+    }
+  }
+
+  if (start < n) {
+    parts.push({ text: line.slice(start), sep: "", trailingSpace: "" });
+  }
+  return parts;
+}
+
+function splitClausesProtected(sentenceText: string): SplitPart[] {
+  const mask = computeProtectedMask(sentenceText);
+  const n = sentenceText.length;
+  const parts: SplitPart[] = [];
+  let start = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (mask[i] === 1) continue;
+    const ch = sentenceText[i]!;
+    let isCommaSep = false;
+    if (ch === "，" || ch === "、") {
+      isCommaSep = true;
+    } else if (ch === ",") {
+      const prevIsDigit = i > 0 && isDigitCode(sentenceText.charCodeAt(i - 1));
+      const nextIsDigit = i + 1 < n && isDigitCode(sentenceText.charCodeAt(i + 1));
+      if (!(prevIsDigit && nextIsDigit)) {
+        isCommaSep = true;
+      }
+    }
+    if (isCommaSep) {
+      const text = sentenceText.slice(start, i);
+      let wsEnd = i + 1;
+      while (wsEnd < n && (sentenceText[wsEnd] === " " || sentenceText[wsEnd] === "\t")) wsEnd++;
+      const trailingSpace = sentenceText.slice(i + 1, wsEnd);
+      parts.push({ text, sep: ch, trailingSpace });
+      start = wsEnd;
+      i = wsEnd - 1;
+    }
+  }
+
+  if (start < n) {
+    parts.push({ text: sentenceText.slice(start), sep: "", trailingSpace: "" });
+  }
+  return parts;
+}
+
+const EXPLICIT_TRAILING_ACK_MARKER_RE =
+  /(?:^(?:仅|只|只需|只需要|请|本轮|这一轮|此轮|确认收到)|(?:即可|就行)$|^(?:only|just|simply|please|acknowledge|for[ \t]+this[ \t]+turn)\b|^(?:reply|respond|answer|say)[ \t]+(?:only|just)\b|\b(?:only|to[ \t]+confirm)$)/i;
+
+function stripTrailingInlineAck(clauseText: string): { text: string; changed: boolean } {
+  const trimmed = trimHorizontalEnd(clauseText);
+  if (!trimmed) return { text: clauseText, changed: false };
+
+  // Never strip inside third-party specs or conditional rules
+  const lead = trimmed.trimStart();
+  if (
+    THIRD_PARTY_SUBJECT_RE.test(lead) ||
+    (EN_NON_ACK_CONDITION_RE.test(lead) && !EN_UNDERSTAND_CONDITION_RE.test(lead)) ||
+    (ZH_NON_ACK_CONDITION_RE.test(lead) && !ZH_UNDERSTAND_CONDITION_RE.test(lead))
+  ) {
+    return { text: clauseText, changed: false };
+  }
+
+  // 1. Dash-delimited trailing ack (e.g. `规则：仅输出数字 — 仅回复收到`)
+  const mask = computeProtectedMask(trimmed);
+  for (let i = trimmed.length - 1; i >= 1; i--) {
+    if (mask[i] === 1) continue;
+    const ch = trimmed[i]!;
+    if (ch === "—" || ch === "–" || (ch === "-" && trimmed[i - 1] === "-")) {
+      let dashStart = i;
+      while (
+        dashStart > 0 &&
+        (trimmed[dashStart - 1] === "—" ||
+          trimmed[dashStart - 1] === "–" ||
+          trimmed[dashStart - 1] === "-")
+      ) {
+        dashStart--;
+      }
+      const right = trimmed.slice(i + 1).trim();
+      const left = trimHorizontalEnd(trimmed.slice(0, dashStart));
+      if (left.length > 0 && right.length > 0 && isTurnLocalAckClause(right)) {
+        return { text: left, changed: true };
+      }
+      break;
+    }
+  }
+
+  // 2. Strictly O(N) backward token scan for unpunctuated trailing ack
+  //    (e.g. `规则：只输出英文 仅回复收到` or `Output JSON reply only 'Received'`)
+  let scanIdx = trimmed.length;
+  for (let tokensBack = 0; tokensBack < 5 && scanIdx > 0; tokensBack++) {
+    // Skip current non-whitespace token (respecting protected quotes/parens)
+    while (scanIdx > 0) {
+      const c = trimmed.charCodeAt(scanIdx - 1);
+      if ((c === 32 || c === 9) && mask[scanIdx - 1] === 0) break;
+      scanIdx--;
+    }
+    const tokenStart = scanIdx;
+    // Skip horizontal whitespace before this token
+    while (scanIdx > 0) {
+      const c = trimmed.charCodeAt(scanIdx - 1);
+      if ((c === 32 || c === 9) && mask[scanIdx - 1] === 0) scanIdx--;
+      else break;
+    }
+    if (scanIdx === 0) break;
+    const tail = trimmed.slice(tokenStart);
+    if (tail.length > 120) break;
+    if (EXPLICIT_TRAILING_ACK_MARKER_RE.test(tail) && isTurnLocalAckClause(tail)) {
+      const left = trimHorizontalEnd(trimmed.slice(0, scanIdx));
+      if (left.length > 0) {
+        return { text: left, changed: true };
+      }
+    }
+  }
+
+  return { text: clauseText, changed: false };
+}
+
+function isPureAckBlock(text: string): boolean {
+  const sents = splitSentencesProtected(text);
+  if (sents.length === 0) return false;
+  let sawAck = false;
+  for (const sent of sents) {
+    const clauses = splitClausesProtected(sent.text);
+    const isAck = clauses.map((c) => isTurnLocalAckClause(c.text));
+    const isComp = clauses.map((c, idx) => !isAck[idx] && isAckCompanionClause(c.text));
+    const drop = new Array<boolean>(clauses.length).fill(false);
+    for (let i = 0; i < clauses.length; i++) {
+      if (isAck[i]) {
+        sawAck = true;
+        drop[i] = true;
+        for (let l = i - 1; l >= 0 && isComp[l]; l--) drop[l] = true;
+        for (let r = i + 1; r < clauses.length && isComp[r]; r++) drop[r] = true;
+      }
+    }
+    for (let i = 0; i < clauses.length; i++) {
+      if (!drop[i] && trimEdgeClausePunct(clauses[i]!.text).length > 0) {
+        return false;
+      }
+    }
+  }
+  return sawAck;
+}
+
+/**
+ * Strips parenthetical turn-local acknowledgement asides such as
+ * `（仅回复收到）` or `(Reply only "Received")` in strictly O(N) time.
+ */
+function stripParentheticalAcks(line: string): { text: string; changed: boolean } {
+  const n = line.length;
+  const spans: Array<{ start: number; end: number }> = [];
+  const asciiStack: number[] = [];
+  const fullStack: number[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const ch = line[i]!;
+    if (ch === "(") {
+      asciiStack.push(i);
+    } else if (ch === ")" && asciiStack.length > 0) {
+      const start = asciiStack.pop()!;
+      if (asciiStack.length === 0 && fullStack.length === 0) {
+        spans.push({ start, end: i });
+      }
+    } else if (ch === "（") {
+      fullStack.push(i);
+    } else if (ch === "）" && fullStack.length > 0) {
+      const start = fullStack.pop()!;
+      if (fullStack.length === 0 && asciiStack.length === 0) {
+        spans.push({ start, end: i });
+      }
+    }
+  }
+
+  if (spans.length === 0) return { text: line, changed: false };
+
+  let out = "";
+  let cursor = 0;
+  let changed = false;
+
+  for (const span of spans) {
+    if (span.start < cursor) continue;
+    const inner = line.slice(span.start + 1, span.end).trim();
+    if (inner.length > 0 && inner.length <= 160 && isPureAckBlock(inner)) {
+      changed = true;
+      let leftEnd = span.start;
+      while (leftEnd > cursor && (line[leftEnd - 1] === " " || line[leftEnd - 1] === "\t")) {
+        leftEnd--;
+      }
+      let rightStart = span.end + 1;
+      while (rightStart < n && (line[rightStart] === " " || line[rightStart] === "\t")) {
+        rightStart++;
+      }
+      out += line.slice(cursor, leftEnd);
+      const hasLeft = leftEnd > 0 && !/[\s(（]/.test(line[leftEnd - 1]!);
+      const hasRight = rightStart < n && !/[\s)）.,。！？；;，、:：]/.test(line[rightStart]!);
+      if (hasLeft && hasRight) {
+        out += " ";
+      }
+      cursor = rightStart;
+    }
+  }
+
+  if (!changed) return { text: line, changed: false };
+  out += line.slice(cursor);
+  return { text: out, changed: true };
+}
+
+interface SanitizedSentence {
+  text: string;
+  sep: string;
+  trailingSpace: string;
+  bareSwitchHeader: boolean;
+}
+
+function sanitizeZone1Line(line: string): { text: string; changed: boolean } {
+  if (!line.trim()) return { text: line, changed: false };
+
+  let working = line;
+  let anyChanged = false;
+
+  const parenRes = stripParentheticalAcks(working);
+  if (parenRes.changed) {
+    working = parenRes.text;
+    anyChanged = true;
+  }
+
+  const rawSentences = splitSentencesProtected(working);
+  const keptSentences: SanitizedSentence[] = [];
+
+  for (const sent of rawSentences) {
+    const rawClauses = splitClausesProtected(sent.text);
+    interface ClauseItem {
+      text: string;
+      sep: string;
+      trailingSpace: string;
+      isSwitchHeader: boolean;
+    }
+    const items: ClauseItem[] = [];
+    let sentChanged = false;
+
+    for (let idx = 0; idx < rawClauses.length; idx++) {
+      const c = rawClauses[idx]!;
+      // Only rewrite imperative task-switch phrasing at the start of a sentence (first clause)
+      if (idx === 0) {
+        const sw = tryExtractImperativeTaskSwitch(c.text);
+        if (sw) {
+          sentChanged = true;
+          if (sw.remainder.length > 0) {
+            items.push({
+              text: sw.labelHeader,
+              sep: "",
+              trailingSpace: "",
+              isSwitchHeader: true,
+            });
+            items.push({
+              text: sw.remainder,
+              sep: c.sep,
+              trailingSpace: c.trailingSpace,
+              isSwitchHeader: false,
+            });
+          } else {
+            items.push({
+              text: sw.labelHeader,
+              sep: c.sep,
+              trailingSpace: c.trailingSpace,
+              isSwitchHeader: true,
+            });
+          }
+          continue;
+        }
+      }
+      items.push({
+        text: c.text,
+        sep: c.sep,
+        trailingSpace: c.trailingSpace,
+        isSwitchHeader: false,
+      });
+    }
+
+    const isAck = items.map((it) => !it.isSwitchHeader && isTurnLocalAckClause(it.text));
+    const isComp = items.map(
+      (it, idx) => !it.isSwitchHeader && !isAck[idx] && isAckCompanionClause(it.text),
+    );
+    const drop = new Array<boolean>(items.length).fill(false);
+
+    for (let i = 0; i < items.length; i++) {
+      if (isAck[i]) {
+        drop[i] = true;
+        sentChanged = true;
+        for (let l = i - 1; l >= 0 && isComp[l]; l--) {
+          drop[l] = true;
+        }
+        for (let r = i + 1; r < items.length && isComp[r]; r++) {
+          drop[r] = true;
+        }
+      }
+    }
+
+    const surviving: ClauseItem[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (drop[i]) continue;
+      const item = items[i]!;
+      if (!item.isSwitchHeader) {
+        const inlineRes = stripTrailingInlineAck(item.text);
+        if (inlineRes.changed) {
+          sentChanged = true;
+          if (trimEdgeClausePunct(inlineRes.text).length === 0) {
+            continue;
+          }
+          surviving.push({ ...item, text: inlineRes.text });
+          continue;
+        }
+      }
+      if (trimEdgeClausePunct(item.text).length === 0 && !item.isSwitchHeader) {
+        continue;
+      }
+      surviving.push(item);
+    }
+
+    if (surviving.length === 0) {
+      if (sent.text.trim().length > 0) {
+        anyChanged = true;
+      }
+      continue;
+    }
+
+    if (!sentChanged) {
+      keptSentences.push({
+        text: sent.text,
+        sep: sent.sep,
+        trailingSpace: sent.trailingSpace,
+        bareSwitchHeader: false,
+      });
+      continue;
+    }
+
+    anyChanged = true;
+    const bareSwitchHeader = surviving.length === 1 && surviving[0]!.isSwitchHeader;
+    let rebuilt = "";
+    for (let i = 0; i < surviving.length; i++) {
+      const cur = surviving[i]!;
+      const next = surviving[i + 1];
+      const textPart = i === 0 ? cur.text.trimStart() : cur.text.trim();
+      rebuilt += textPart;
+      if (next) {
+        if (cur.isSwitchHeader) {
+          const nextTrim = next.text.trimStart();
+          if (nextTrim.startsWith("（") || nextTrim.startsWith("(")) {
+            rebuilt += "";
+          } else {
+            rebuilt += ". ";
+          }
+        } else {
+          rebuilt += cur.sep ? `${cur.sep}${cur.trailingSpace}` : ", ";
+        }
+      }
+    }
+
+    keptSentences.push({
+      text: rebuilt.trimEnd(),
+      sep: sent.sep,
+      trailingSpace: sent.trailingSpace,
+      bareSwitchHeader,
+    });
+  }
+
+  if (!anyChanged) {
+    return { text: line, changed: false };
+  }
+
+  if (keptSentences.length === 0) {
+    return { text: "", changed: true };
+  }
+
+  let result = "";
+  for (let i = 0; i < keptSentences.length; i++) {
+    const cur = keptSentences[i]!;
+    const hasNext = i + 1 < keptSentences.length;
+    result += cur.text;
+    if (hasNext) {
+      if (cur.bareSwitchHeader) {
+        result += ". ";
+      } else if (cur.sep && !/^[.…]+$/.test(cur.sep)) {
+        result += `${cur.sep}${cur.trailingSpace}`;
+      } else if (cur.sep === ".") {
+        result += `.${cur.trailingSpace || " "}`;
+      } else {
+        result += ". ";
+      }
+    } else if (!cur.bareSwitchHeader && cur.sep && !/^(?:\.{2,}|…+)$/.test(cur.sep)) {
+      result += cur.sep;
+    }
+  }
+
+  return { text: result.trim(), changed: true };
+}
+
+/**
+ * Deterministically strips ephemeral historical interactive directives from
+ * Zone 1 (`pinned_prefix` / `stable_frame`) text to prevent cross-turn
+ * instruction leakage (e.g. echoing `Received. Switching to task Atlas` or
+ * copying Chinese setup phrases into exact-match outputs), while preserving
+ * all durable constraints, facts, identifiers, and Zone 1 KV-Cache stability.
+ *
+ * Strictly O(N) linear time, zero external dependencies, and exact identity on
+ * clean inputs with no historical interactive directives.
+ */
+export function sanitizeZone1DirectiveText(text: string): string {
+  if (!text) return "";
+  const hasCr = text.includes("\r");
+  const normalized = hasCr ? text.replace(/\r\n?/g, "\n") : text;
+  const lines = normalized.split("\n");
+  const outLines: string[] = [];
+  let anyChanged = false;
+
+  for (const line of lines) {
+    const res = sanitizeZone1Line(line);
+    if (res.changed) {
+      anyChanged = true;
+      if (res.text.length > 0) {
+        outLines.push(res.text);
+      }
+    } else {
+      outLines.push(line);
+    }
+  }
+
+  if (!anyChanged) {
+    return text;
+  }
+
+  return outLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
