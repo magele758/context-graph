@@ -3,6 +3,14 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  applyCorrectionsToNodeContent,
+  decomposeDirectiveUtterance,
+  formatStandaloneCorrectionContent,
+  normalizeMatchKey,
+  parseKeyValueClause,
+  type CorrectionOperation,
+} from "./correction.ts";
+import {
   CONTEXT_TIERS,
   ContextGraphError,
   CycleDetectedError,
@@ -131,6 +139,56 @@ interface RawEdgeRow {
   weight: number;
   metadata_json: string;
   created_at: string;
+}
+
+const TIER_PRIORITY: Record<ContextTier, number> = {
+  pinned_prefix: 3,
+  stable_frame: 2,
+  working_subgraph: 1,
+  ephemeral_leaf: 0,
+};
+
+const NON_CORRECTABLE_RESOURCE_PREFIX_RE = /^(?:file:|file_err:|cmd:|search:|system:)/;
+
+interface MatchedCorrectionTarget {
+  node: GraphNode;
+  updatedContent: string;
+  matchedOps: CorrectionOperation[];
+  bestTier: 1 | 2 | 3 | 4;
+}
+
+function higherPriorityTier(a: ContextTier, b: ContextTier): ContextTier {
+  return TIER_PRIORITY[b] > TIER_PRIORITY[a] ? b : a;
+}
+
+function isEligibleCorrectionTarget(node: GraphNode): boolean {
+  if (node.status !== "active") return false;
+  if (
+    node.kind === "system" ||
+    node.kind === "artifact" ||
+    node.kind === "observation" ||
+    node.kind === "summary"
+  ) {
+    return false;
+  }
+  if (node.kind === "fact" && node.role === "assistant") {
+    return false;
+  }
+  if (node.resourceKey && NON_CORRECTABLE_RESOURCE_PREFIX_RE.test(node.resourceKey)) {
+    return false;
+  }
+  return true;
+}
+
+function scopeMatchesHint(node: GraphNode, scopeHint: string): boolean {
+  if (node.scope === scopeHint) return true;
+  if (node.scope === "global") {
+    const bareName = scopeHint.replace(/^(?:task|project):/, "");
+    if (bareName && node.content.toLowerCase().includes(bareName.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function clampSalience(v: number): number {
@@ -481,9 +539,181 @@ export class GraphStore {
     return rows.map((r) => this.hydrateEdge(r));
   }
 
+  private getActiveTaskScope(graphId: string): string | null {
+    const row = this.db
+      .prepare("SELECT metadata_json FROM graphs WHERE id = ?")
+      .get(graphId) as { metadata_json: string } | undefined;
+    if (!row) return null;
+    try {
+      const meta = JSON.parse(row.metadata_json) as Record<string, unknown>;
+      return typeof meta.activeTaskScope === "string" && meta.activeTaskScope.trim()
+        ? meta.activeTaskScope.trim()
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private setActiveTaskScope(graphId: string, activeTaskScope: string, now: string): void {
+    const row = this.db
+      .prepare("SELECT metadata_json FROM graphs WHERE id = ?")
+      .get(graphId) as { metadata_json: string } | undefined;
+    if (!row) return;
+    let meta: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(row.metadata_json) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        meta = parsed as Record<string, unknown>;
+      }
+    } catch {
+      meta = {};
+    }
+    if (meta.activeTaskScope === activeTaskScope) return;
+    meta.activeTaskScope = activeTaskScope;
+    this.db
+      .prepare("UPDATE graphs SET metadata_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(meta), now, graphId);
+  }
+
+  private findCorrectionTargets(
+    graphId: string,
+    corrections: readonly CorrectionOperation[],
+    preferredScope: string,
+    activeTaskScope: string | null,
+  ): MatchedCorrectionTarget[] {
+    if (corrections.length === 0) return [];
+    const activeRows = this.db
+      .prepare("SELECT * FROM nodes WHERE graph_id = ? AND status = 'active' ORDER BY seq ASC")
+      .all(graphId) as unknown as RawNodeRow[];
+    const candidates = activeRows
+      .map((r) => this.hydrateNode(r))
+      .filter(isEligibleCorrectionTarget);
+    if (candidates.length === 0) return [];
+
+    // Match each operation independently against active candidates, then aggregate per target node
+    const opsByTargetId = new Map<
+      string,
+      { node: GraphNode; ops: CorrectionOperation[]; bestTier: 1 | 2 | 3 | 4 }
+    >();
+
+    for (const op of corrections) {
+      const opScope =
+        op.targetScopeHint ?? (preferredScope !== "global" ? preferredScope : activeTaskScope);
+
+      interface ScoredCandidate {
+        node: GraphNode;
+        matchTier: 1 | 2 | 3 | 4;
+        inPreferredScope: boolean;
+        zonePriority: number;
+      }
+
+      const scored: ScoredCandidate[] = [];
+      for (const cand of candidates) {
+        // Guard explicit named scope hints (e.g. `更正海棠项目：...`) from crossing into another project's scope
+        if (
+          op.targetScopeHint &&
+          cand.scope !== op.targetScopeHint &&
+          cand.scope !== "global"
+        ) {
+          continue;
+        }
+        const res = applyCorrectionsToNodeContent(cand.content, [op], cand.kind);
+        if (!res.applied || res.bestTier === 0) continue;
+
+        const inPreferredScope = opScope
+          ? scopeMatchesHint(cand, opScope)
+          : cand.scope === "global";
+        scored.push({
+          node: cand,
+          matchTier: res.bestTier,
+          inPreferredScope,
+          zonePriority: TIER_PRIORITY[cand.tier],
+        });
+      }
+
+      if (scored.length === 0) continue;
+
+      const hasExplicitOldAnchor =
+        op.kind === "replace" ||
+        (op.kind === "field_update" && Boolean(op.oldValue));
+
+      // Prefer candidates in the matching scope when any exist
+      let pool = scored;
+      if (opScope) {
+        const scopeMatches = scored.filter((s) => s.inPreferredScope);
+        if (scopeMatches.length > 0) {
+          pool = scopeMatches;
+        } else if (!hasExplicitOldAnchor && op.targetScopeHint) {
+          // Explicit named scope hint with zero candidates in that scope -> do not clobber another scope
+          continue;
+        }
+      }
+
+      // Narrow to strictest match tier (1 < 2 < 3 < 4)
+      let minTier: 1 | 2 | 3 | 4 = 4;
+      for (const item of pool) {
+        if (item.matchTier < minTier) minTier = item.matchTier;
+      }
+      pool = pool.filter((s) => s.matchTier === minTier);
+
+      // Sort highest-priority Zone first, then most recent seq
+      pool.sort((a, b) => {
+        if (b.zonePriority !== a.zonePriority) return b.zonePriority - a.zonePriority;
+        return b.node.seq - a.node.seq;
+      });
+
+      // For unscoped field updates without an oldValue, or non-KV typed corrections, target ONLY the top winning node
+      // to avoid over-superseding unrelated scopes or multiple distinct statements.
+      const winners =
+        !hasExplicitOldAnchor &&
+        (op.kind === "field_update" ||
+          (op.kind === "typed_correction" && !op.normalizedField))
+          ? [pool[0]!]
+          : pool;
+
+      for (const win of winners) {
+        const existing = opsByTargetId.get(win.node.id);
+        if (existing) {
+          existing.ops.push(op);
+          if (win.matchTier < existing.bestTier) existing.bestTier = win.matchTier;
+        } else {
+          opsByTargetId.set(win.node.id, {
+            node: win.node,
+            ops: [op],
+            bestTier: win.matchTier,
+          });
+        }
+      }
+    }
+
+    const results: MatchedCorrectionTarget[] = [];
+    for (const entry of opsByTargetId.values()) {
+      const patched = applyCorrectionsToNodeContent(entry.node.content, entry.ops, entry.node.kind);
+      if (patched.applied) {
+        results.push({
+          node: entry.node,
+          updatedContent: patched.content,
+          matchedOps: entry.ops,
+          bestTier: entry.bestTier,
+        });
+      }
+    }
+
+    // Order highest-priority target first (Zone 1 > Zone 2, highest salience, latest seq)
+    results.sort((a, b) => {
+      const tierDiff = TIER_PRIORITY[b.node.tier] - TIER_PRIORITY[a.node.tier];
+      if (tierDiff !== 0) return tierDiff;
+      if (b.node.salience !== a.node.salience) return b.node.salience - a.node.salience;
+      return b.node.seq - a.node.seq;
+    });
+
+    return results;
+  }
+
   private addNodeInternal(
     graphId: string,
     input: AddNodeInput,
+    internalOpts?: { skipAutoCorrection?: boolean; explicitSupersedeIds?: string[] },
   ): { node: GraphNode; autoEdges: GraphEdge[]; supersededIds: string[] } {
     if (!NODE_KINDS.includes(input.kind)) {
       throw new ContextGraphError(`Invalid node kind '${String(input.kind)}'`, "VALIDATION_ERROR", 400);
@@ -495,7 +725,8 @@ export class GraphStore {
     if (!MESSAGE_ROLES.includes(role)) {
       throw new ContextGraphError(`Invalid role '${String(role)}'`, "VALIDATION_ERROR", 400);
     }
-    const tier = input.tier ?? DEFAULT_TIER_BY_KIND[input.kind];
+    let kind: NodeKind = input.kind;
+    let tier = input.tier ?? DEFAULT_TIER_BY_KIND[input.kind];
     if (!CONTEXT_TIERS.includes(tier)) {
       throw new ContextGraphError(`Invalid tier '${String(tier)}'`, "VALIDATION_ERROR", 400);
     }
@@ -518,7 +749,7 @@ export class GraphStore {
       throw new ContextGraphError(`Node '${id}' already exists in graph '${graphId}'`, "ALREADY_EXISTS", 409);
     }
 
-    const resourceKey = input.resourceKey?.trim() ? input.resourceKey.trim() : null;
+    let resourceKey = input.resourceKey?.trim() ? input.resourceKey.trim() : null;
     let version = 1;
     let priorActiveForResource: RawNodeRow[] = [];
 
@@ -534,15 +765,119 @@ export class GraphStore {
       }
     }
 
-    const content = input.content;
-    const summary = input.summary?.trim() || deriveSummary(content, input.kind, resourceKey);
-    const stub = input.stub?.trim() || deriveStub(id, input.kind, resourceKey, version, summary);
+    let content = input.content;
+    let salience = clampSalience(input.salience ?? DEFAULT_SALIENCE_BY_KIND[input.kind]);
+    let scope = input.scope?.trim() || "global";
+    let metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
+    const correctionSupersedeTargets: GraphNode[] = [];
+
+    // Automatic conversational correction supersession for direct `addNode` / HTTP `/nodes` / MCP `cg_add_node`
+    const canAutoCorrect =
+      !internalOpts?.skipAutoCorrection &&
+      status === "active" &&
+      priorActiveForResource.length === 0 &&
+      (!input.conflictsWith || input.conflictsWith.length === 0) &&
+      kind !== "system" &&
+      kind !== "artifact" &&
+      kind !== "observation" &&
+      kind !== "summary" &&
+      !(kind === "fact" && role === "assistant") &&
+      !(resourceKey && NON_CORRECTABLE_RESOURCE_PREFIX_RE.test(resourceKey));
+
+    if (canAutoCorrect) {
+      const decomposed = decomposeDirectiveUtterance(content);
+      if (decomposed.corrections.length > 0) {
+        const activeTaskScope = this.getActiveTaskScope(graphId);
+        const matchedTargets = this.findCorrectionTargets(
+          graphId,
+          decomposed.corrections,
+          scope,
+          activeTaskScope,
+        );
+        if (matchedTargets.length > 0) {
+          const primary = matchedTargets[0]!;
+          // Promote tier & kind from superseded target so a Zone 1 constraint correction is never evicted in Zone 2
+          tier = higherPriorityTier(tier, primary.node.tier);
+          if (kind === "fact") {
+            kind = primary.node.kind;
+          }
+          if (scope === "global" && primary.node.scope !== "global") {
+            scope = primary.node.scope;
+          }
+          salience = Math.max(salience, primary.node.salience);
+
+          // Inherit target's resourceKey when caller did not supply an explicit one
+          if (!resourceKey && primary.node.resourceKey) {
+            resourceKey = primary.node.resourceKey;
+            const maxVerRow = this.db
+              .prepare("SELECT COALESCE(MAX(version), 0) as max_ver FROM nodes WHERE graph_id = ? AND resource_key = ?")
+              .get(graphId, resourceKey) as { max_ver: number };
+            version = Math.max(version, Number(maxVerRow.max_ver) + 1);
+          }
+
+          // Assemble deduplicated replacement content, preserving any extra non-correction clauses in the incoming text
+          const mergedParts: string[] = [];
+          const seenNorm = new Set<string>();
+          for (const mt of matchedTargets) {
+            const norm = normalizeMatchKey(mt.updatedContent);
+            if (norm && !seenNorm.has(norm)) {
+              seenNorm.add(norm);
+              mergedParts.push(mt.updatedContent);
+            }
+            correctionSupersedeTargets.push(mt.node);
+          }
+          for (const extraDir of decomposed.directives) {
+            const norm = normalizeMatchKey(extraDir.content);
+            if (norm && !seenNorm.has(norm)) {
+              seenNorm.add(norm);
+              mergedParts.push(extraDir.content);
+            }
+          }
+          for (const resClause of decomposed.residualClauses) {
+            const norm = normalizeMatchKey(resClause);
+            if (norm && !seenNorm.has(norm)) {
+              seenNorm.add(norm);
+              mergedParts.push(resClause);
+            }
+          }
+          if (mergedParts.length > 0) {
+            content = mergedParts.join("；");
+          }
+
+          metadata = {
+            ...metadata,
+            autoSupersededCorrection: true,
+            originalCorrectionText: input.content,
+            supersededTargetIds: matchedTargets.map((m) => m.node.id),
+          };
+        }
+      }
+    }
+
+    // Pre-compute bumped version across correction / explicit supersede targets so stub & version stay in sync
+    for (const target of correctionSupersedeTargets) {
+      if (target.version + 1 > version) {
+        version = target.version + 1;
+      }
+    }
+    if (internalOpts?.explicitSupersedeIds && internalOpts.explicitSupersedeIds.length > 0) {
+      const verStmt = this.db.prepare(
+        "SELECT version FROM nodes WHERE graph_id = ? AND id = ?",
+      );
+      for (const targetId of internalOpts.explicitSupersedeIds) {
+        const row = verStmt.get(graphId, targetId) as { version: number } | undefined;
+        if (row && Number(row.version) + 1 > version) {
+          version = Number(row.version) + 1;
+        }
+      }
+    }
+
+    const summary = input.summary?.trim() || deriveSummary(content, kind, resourceKey);
+    const stub = input.stub?.trim() || deriveStub(id, kind, resourceKey, version, summary);
 
     const tokens = Math.max(1, countTokens(content));
     const summaryTokens = Math.max(1, countTokens(summary));
     const stubTokens = Math.max(1, countTokens(stub));
-    const salience = clampSalience(input.salience ?? DEFAULT_SALIENCE_BY_KIND[input.kind]);
-    const scope = input.scope?.trim() || "global";
     const embedding = embedText(`${summary}\n${content}`, resourceKey);
     const now = new Date().toISOString();
 
@@ -560,7 +895,7 @@ export class GraphStore {
         graphId,
         seq,
         turn,
-        input.kind,
+        kind,
         role,
         scope,
         tier,
@@ -575,13 +910,14 @@ export class GraphStore {
         resourceKey,
         version,
         JSON.stringify(embedding),
-        JSON.stringify(input.metadata ?? {}),
+        JSON.stringify(metadata),
         now,
         now,
       );
 
     const autoEdges: GraphEdge[] = [];
     const supersededIds: string[] = [];
+    const supersededIdSet = new Set<string>();
 
     for (const prev of priorActiveForResource) {
       const edge = this.addEdgeInternal(graphId, {
@@ -591,7 +927,36 @@ export class GraphStore {
         metadata: { autoResourceKey: resourceKey, fromVersion: prev.version, toVersion: version },
       });
       autoEdges.push(edge);
-      supersededIds.push(prev.id);
+      if (!supersededIdSet.has(prev.id)) {
+        supersededIdSet.add(prev.id);
+        supersededIds.push(prev.id);
+      }
+    }
+
+    for (const target of correctionSupersedeTargets) {
+      if (target.id === id || supersededIdSet.has(target.id)) continue;
+      const edge = this.addEdgeInternal(graphId, {
+        sourceId: id,
+        targetId: target.id,
+        kind: "supersedes",
+        metadata: { autoCorrection: true, fromVersion: target.version },
+      });
+      autoEdges.push(edge);
+      supersededIdSet.add(target.id);
+      supersededIds.push(target.id);
+    }
+
+    for (const targetId of internalOpts?.explicitSupersedeIds ?? []) {
+      if (targetId === id || supersededIdSet.has(targetId)) continue;
+      const edge = this.addEdgeInternal(graphId, {
+        sourceId: id,
+        targetId,
+        kind: "supersedes",
+        metadata: { autoCorrection: true },
+      });
+      autoEdges.push(edge);
+      supersededIdSet.add(targetId);
+      supersededIds.push(targetId);
     }
 
     for (const targetId of input.dependsOn ?? []) {
@@ -822,7 +1187,8 @@ export class GraphStore {
         typeof input.turn === "number" && input.turn >= 1
           ? Math.floor(input.turn)
           : Number(turnRow.max_turn) + 1;
-      const scope = input.scope?.trim() || "global";
+      const explicitScope = input.scope?.trim() || null;
+      const scope = explicitScope || "global";
 
       const addedNodes: GraphNode[] = [];
       const addedEdges: GraphEdge[] = [];
@@ -837,6 +1203,233 @@ export class GraphStore {
       };
 
       let activeFrameId = input.taskFrameId;
+      let activeTaskScope = this.getActiveTaskScope(graphId);
+
+      const upsertActiveTaskFrame = (
+        switchedScope: string,
+        taskName: string,
+        turnNum: number,
+      ): GraphNode | undefined => {
+        const nowIso = new Date().toISOString();
+        this.setActiveTaskScope(graphId, switchedScope, nowIso);
+        activeTaskScope = switchedScope;
+
+        const existingFrame = this.db
+          .prepare(
+            "SELECT * FROM nodes WHERE graph_id = ? AND resource_key = 'task_frame:active' AND status = 'active' ORDER BY seq DESC LIMIT 1",
+          )
+          .get(graphId) as RawNodeRow | undefined;
+        if (existingFrame && existingFrame.scope === switchedScope) {
+          return this.hydrateNode(existingFrame);
+        }
+        return recordAdded(
+          this.addNodeInternal(
+            graphId,
+            {
+              turn: turnNum,
+              kind: "task_frame",
+              role: "system",
+              scope: switchedScope,
+              tier: "stable_frame",
+              content: `Task: ${taskName}`,
+              resourceKey: "task_frame:active",
+            },
+            { skipAutoCorrection: true },
+          ),
+        );
+      };
+
+      const ingestDecomposedUtterance = (
+        text: string,
+        opts: {
+          turn: number;
+          baseScope: string;
+          defaultKind: NodeKind;
+          defaultRole: MessageRole;
+          defaultTier: ContextTier;
+          defaultSalience?: number;
+          scopedTo?: string[];
+          requireMultiOrCorrection?: boolean;
+        },
+      ): boolean => {
+        const dec = decomposeDirectiveUtterance(text);
+        if (!dec.hasStructuredSemantics) {
+          return false;
+        }
+        if (
+          opts.requireMultiOrCorrection &&
+          dec.corrections.length === 0 &&
+          dec.clauses.length <= 1
+        ) {
+          return false;
+        }
+
+        let effectiveScope = opts.baseScope;
+        if (dec.switchedScope && dec.switchedTaskName) {
+          effectiveScope = dec.switchedScope;
+          upsertActiveTaskFrame(dec.switchedScope, dec.switchedTaskName, opts.turn);
+        } else if (!explicitScope && activeTaskScope) {
+          effectiveScope = activeTaskScope;
+        }
+
+        // 1. Apply structured directives (goals / constraints / decisions) first so intra-turn corrections can also resolve
+        for (const dir of dec.directives) {
+          const dirTier: ContextTier =
+            dir.kind === "decision" ? "working_subgraph" : "pinned_prefix";
+          const dirRole: MessageRole =
+            dir.kind === "decision" ? "assistant" : opts.defaultRole;
+          const dirResourceKey =
+            dir.kind === "constraint" && dir.attributeKey
+              ? `constraint:${effectiveScope}:${dir.attributeKey}`
+              : null;
+          recordAdded(
+            this.addNodeInternal(
+              graphId,
+              {
+                turn: opts.turn,
+                kind: dir.kind,
+                role: dirRole,
+                scope: effectiveScope,
+                tier: dirTier,
+                content: dir.content,
+                resourceKey: dirResourceKey,
+                scopedTo: dirTier === "working_subgraph" ? opts.scopedTo : undefined,
+              },
+              { skipAutoCorrection: true },
+            ),
+          );
+        }
+
+        // 2. Apply explicit corrections with targeted graph supersession
+        for (const op of dec.corrections) {
+          const matchedTargets = this.findCorrectionTargets(
+            graphId,
+            [op],
+            effectiveScope,
+            activeTaskScope,
+          );
+          if (matchedTargets.length > 0) {
+            // Group targets producing identical patched text to avoid duplicate replacement nodes
+            const grouped = new Map<
+              string,
+              { primary: GraphNode; updatedContent: string; targetIds: string[] }
+            >();
+            for (const mt of matchedTargets) {
+              const norm = normalizeMatchKey(mt.updatedContent);
+              const existing = grouped.get(norm);
+              if (existing) {
+                existing.targetIds.push(mt.node.id);
+                if (TIER_PRIORITY[mt.node.tier] > TIER_PRIORITY[existing.primary.tier]) {
+                  existing.primary = mt.node;
+                }
+              } else {
+                grouped.set(norm, {
+                  primary: mt.node,
+                  updatedContent: mt.updatedContent,
+                  targetIds: [mt.node.id],
+                });
+              }
+            }
+
+            for (const grp of grouped.values()) {
+              const primary = grp.primary;
+              const promotedTier = higherPriorityTier(opts.defaultTier, primary.tier);
+              const promotedKind: NodeKind =
+                opts.defaultKind === "fact" ? primary.kind : opts.defaultKind;
+              const targetScope = primary.scope || effectiveScope;
+              const targetKv = parseKeyValueClause(grp.updatedContent);
+              const fallbackRk =
+                promotedKind === "constraint" && targetKv
+                  ? `constraint:${targetScope}:${targetKv.normalizedField}`
+                  : null;
+              recordAdded(
+                this.addNodeInternal(
+                  graphId,
+                  {
+                    turn: opts.turn,
+                    kind: promotedKind,
+                    role: primary.role,
+                    scope: targetScope,
+                    tier: promotedTier,
+                    salience: Math.max(opts.defaultSalience ?? DEFAULT_SALIENCE_BY_KIND[promotedKind], primary.salience),
+                    content: grp.updatedContent,
+                    resourceKey: primary.resourceKey ?? fallbackRk,
+                    metadata: {
+                      autoSupersededCorrection: true,
+                      originalCorrectionText: op.rawClause,
+                      supersededTargetIds: grp.targetIds,
+                    },
+                  },
+                  {
+                    skipAutoCorrection: true,
+                    explicitSupersedeIds: grp.targetIds,
+                  },
+                ),
+              );
+            }
+          } else {
+            // No matching prior active node: persist the declarative replacement cleanly so it is never lost
+            const standaloneContent = formatStandaloneCorrectionContent(op);
+            const standaloneKv = parseKeyValueClause(standaloneContent);
+            const standaloneKind: NodeKind =
+              op.kind === "typed_correction"
+                ? op.targetKind
+                : standaloneKv || opts.defaultKind === "constraint"
+                  ? "constraint"
+                  : opts.defaultKind;
+            const standaloneTier: ContextTier =
+              standaloneKind === "constraint" || standaloneKind === "goal"
+                ? "pinned_prefix"
+                : opts.defaultTier;
+            const standaloneScope = op.targetScopeHint ?? effectiveScope;
+            const standaloneRk =
+              standaloneKind === "constraint" && standaloneKv
+                ? `constraint:${standaloneScope}:${standaloneKv.normalizedField}`
+                : null;
+            recordAdded(
+              this.addNodeInternal(
+                graphId,
+                {
+                  turn: opts.turn,
+                  kind: standaloneKind,
+                  role: opts.defaultRole,
+                  scope: standaloneScope,
+                  tier: standaloneTier,
+                  content: standaloneContent,
+                  resourceKey: standaloneRk,
+                  metadata: {
+                    autoSupersededCorrection: false,
+                    originalCorrectionText: op.rawClause,
+                  },
+                },
+                { skipAutoCorrection: true },
+              ),
+            );
+          }
+        }
+
+        // 3. Preserve any non-directive, non-ack residual user text (e.g. questions)
+        if (dec.residualClauses.length > 0) {
+          recordAdded(
+            this.addNodeInternal(
+              graphId,
+              {
+                turn: opts.turn,
+                kind: opts.defaultKind,
+                role: opts.defaultRole,
+                scope: effectiveScope,
+                tier: opts.defaultTier,
+                salience: opts.defaultSalience,
+                content: dec.residualClauses.join("；"),
+                scopedTo: opts.scopedTo,
+              },
+              { skipAutoCorrection: true },
+            ),
+          );
+        }
+
+        return true;
+      };
 
       if (input.system) {
         recordAdded(
@@ -867,18 +1460,31 @@ export class GraphStore {
 
       for (const c of input.constraints ?? []) {
         const item = typeof c === "string" ? { content: c } : c;
-        recordAdded(
-          this.addNodeInternal(graphId, {
-            id: item.id,
+        const decomposedHandled =
+          !item.id &&
+          !item.resourceKey &&
+          ingestDecomposedUtterance(item.content, {
             turn,
-            kind: "constraint",
-            role: "system",
-            scope: "global",
-            tier: "pinned_prefix",
-            content: item.content,
-            resourceKey: item.resourceKey ?? null,
-          }),
-        );
+            baseScope: scope,
+            defaultKind: "constraint",
+            defaultRole: "system",
+            defaultTier: "pinned_prefix",
+            requireMultiOrCorrection: true,
+          });
+        if (!decomposedHandled) {
+          recordAdded(
+            this.addNodeInternal(graphId, {
+              id: item.id,
+              turn,
+              kind: "constraint",
+              role: "system",
+              scope: !explicitScope && activeTaskScope ? activeTaskScope : scope,
+              tier: "pinned_prefix",
+              content: item.content,
+              resourceKey: item.resourceKey ?? null,
+            }),
+          );
+        }
       }
 
       if (input.taskFrame) {
@@ -900,18 +1506,29 @@ export class GraphStore {
       const scopedTo = activeFrameId ? [activeFrameId] : undefined;
 
       if (input.userMessage) {
-        recordAdded(
-          this.addNodeInternal(graphId, {
-            turn,
-            kind: "fact",
-            role: "user",
-            scope,
-            tier: "working_subgraph",
-            salience: 0.8,
-            content: input.userMessage,
-            scopedTo,
-          }),
-        );
+        const handled = ingestDecomposedUtterance(input.userMessage, {
+          turn,
+          baseScope: scope,
+          defaultKind: "fact",
+          defaultRole: "user",
+          defaultTier: "working_subgraph",
+          defaultSalience: 0.8,
+          scopedTo,
+        });
+        if (!handled) {
+          recordAdded(
+            this.addNodeInternal(graphId, {
+              turn,
+              kind: "fact",
+              role: "user",
+              scope,
+              tier: "working_subgraph",
+              salience: 0.8,
+              content: input.userMessage,
+              scopedTo,
+            }),
+          );
+        }
       }
 
       for (const f of input.facts ?? []) {
@@ -1029,20 +1646,36 @@ export class GraphStore {
             : raw.role === "tool"
               ? "observation"
               : "fact");
-        recordAdded(
-          this.addNodeInternal(graphId, {
-            id: raw.id,
+        const rawHandled =
+          raw.role === "user" &&
+          !raw.hidden &&
+          !raw.id &&
+          !raw.resourceKey &&
+          (!raw.kind || raw.kind === "fact" || raw.kind === "constraint") &&
+          ingestDecomposedUtterance(raw.content, {
             turn,
-            kind: inferredKind,
-            role: raw.role,
-            scope,
-            tier: raw.tier,
-            status: raw.hidden ? "retracted" : "active",
-            resourceKey: raw.resourceKey ?? null,
-            content: raw.content,
+            baseScope: scope,
+            defaultKind: inferredKind,
+            defaultRole: "user",
+            defaultTier: raw.tier ?? DEFAULT_TIER_BY_KIND[inferredKind],
             scopedTo,
-          }),
-        );
+          });
+        if (!rawHandled) {
+          recordAdded(
+            this.addNodeInternal(graphId, {
+              id: raw.id,
+              turn,
+              kind: inferredKind,
+              role: raw.role,
+              scope,
+              tier: raw.tier,
+              status: raw.hidden ? "retracted" : "active",
+              resourceKey: raw.resourceKey ?? null,
+              content: raw.content,
+              scopedTo,
+            }),
+          );
+        }
       }
 
       for (const sum of input.summaries ?? []) {

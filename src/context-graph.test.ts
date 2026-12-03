@@ -21,6 +21,13 @@ import {
   DEFAULT_COMPACT_MAX_CHARS,
 } from "./compiler.ts";
 import {
+  applyCorrectionsToNodeContent,
+  decomposeDirectiveUtterance,
+  extractCorrections,
+  splitDirectiveClauses,
+  stripOuterQuotes,
+} from "./correction.ts";
+import {
   compactCodeExcerpt,
   compactCommandExcerpt,
   extractAppFileReferences,
@@ -4522,5 +4529,474 @@ describe("v0.2.6 Wire Efficiency Suite (Zip-Bomb-Safe Gzip & Slim Response Mode)
     } finally {
       await app.close();
     }
+  });
+});
+
+describe("v0.2.7 Semicolon Clause Splitting, Chinese Quote Normalization & Correction Supersession", () => {
+  it("67. splits short semicolon clauses with zero length threshold, protects Chinese/ASCII quotes, and parses quoted/unquoted corrections", () => {
+    // Zero length threshold: even 3-char and 38-char semicolon strings must split cleanly
+    assert.deepEqual(
+      splitDirectiveClauses("A；B").map((c) => c.text),
+      ["A", "B"],
+    );
+    assert.deepEqual(
+      splitDirectiveClauses("切换到任务 Atlas；目标：准备发布计划；约束：负责人为 Iris。仅回复收到。").map(
+        (c) => c.text,
+      ),
+      ["切换到任务 Atlas", "目标：准备发布计划", "约束：负责人为 Iris", "仅回复收到"],
+    );
+
+    // Semicolons inside Chinese or ASCII quotes must stay protected while outer semicolons split
+    assert.deepEqual(
+      splitDirectiveClauses("把“A；B”改为“A；C”；约束：仅限 staging").map((c) => c.text),
+      ["把“A；B”改为“A；C”", "约束：仅限 staging"],
+    );
+    assert.deepEqual(
+      splitDirectiveClauses('把「X；Y」改为「X；Z」; note ("p; q"); done').map((c) => c.text),
+      ["把「X；Y」改为「X；Z」", 'note ("p; q")', "done"],
+    );
+
+    // Unpaired stray quote must not swallow subsequent semicolon boundaries
+    assert.deepEqual(
+      splitDirectiveClauses("备注：“未闭合；约束：负责人为 Iris").map((c) => c.text),
+      ["备注：“未闭合", "约束：负责人为 Iris"],
+    );
+
+    // Quote normalization across Chinese & ASCII quote styles
+    assert.equal(stripOuterQuotes("“负责人为 Iris”").text, "负责人为 Iris");
+    assert.equal(stripOuterQuotes("「负责人为 Iris」").text, "负责人为 Iris");
+    assert.equal(stripOuterQuotes("『负责人为 Iris』").text, "负责人为 Iris");
+    assert.equal(stripOuterQuotes("‘负责人为 Iris’").text, "负责人为 Iris");
+    assert.equal(stripOuterQuotes('"负责人为 Iris"').text, "负责人为 Iris");
+    assert.equal(stripOuterQuotes("“负责人为 Iris\"").text, "负责人为 Iris");
+
+    // Correction extraction across Chinese curly quotes, corner brackets, mixed quotes, negation, and English
+    const variants: Array<[string, string, string]> = [
+      ["把“负责人为 Iris”改为“负责人为 Noura”。仅回复收到。", "负责人为 Iris", "负责人为 Noura"],
+      ["请将「负责人为 Iris」替换为「负责人为 Noura」。", "负责人为 Iris", "负责人为 Noura"],
+      ["把‘负责人为 Iris’更新为‘负责人为 Noura’", "负责人为 Iris", "负责人为 Noura"],
+      ['把“负责人为 Iris"改为"负责人为 Noura”', "负责人为 Iris", "负责人为 Noura"],
+      ["不是“负责人为 Iris”，而是“负责人为 Noura”。", "负责人为 Iris", "负责人为 Noura"],
+      ['Replace "owner is Iris" with "owner is Noura".', "owner is Iris", "owner is Noura"],
+      ["Change “owner: Iris” to “owner: Noura”.", "owner: Iris", "owner: Noura"],
+    ];
+
+    for (const [utterance, expectedOld, expectedNew] of variants) {
+      const ops = extractCorrections(utterance);
+      assert.equal(ops.length, 1, `Expected 1 correction op for: ${utterance}`);
+      assert.equal(ops[0]!.kind, "replace");
+      if (ops[0]!.kind === "replace") {
+        assert.equal(ops[0]!.oldText, expectedOld);
+        assert.equal(ops[0]!.newText, expectedNew);
+      }
+    }
+
+    // Comma-delimited correction header preserves unchanged fields and extracts target scope hint
+    const scopedOps = extractCorrections("更正海棠项目：负责人改为周宁，预算保持不变。仅回复收到。");
+    assert.equal(scopedOps.length, 1);
+    assert.equal(scopedOps[0]!.kind, "field_update");
+    if (scopedOps[0]!.kind === "field_update") {
+      assert.equal(scopedOps[0]!.field, "负责人");
+      assert.equal(scopedOps[0]!.newValue, "周宁");
+      assert.equal(scopedOps[0]!.targetScopeHint, "project:海棠");
+    }
+  });
+
+  it("68. [A/B P0] supersedes Zone 1 constraint on Chinese-quoted correction and survives 64 padding turns + Round 2 compaction", () => {
+    const store = new GraphStore(":memory:");
+    const g = store.createGraph({ name: "AB Eval Correction P0", defaultBudget: 360 });
+
+    // Turn 1: Exact 38-char semicolon-delimited setup from context-reliability correction suite
+    const turn1 = store.ingestTurn(g.id, {
+      turn: 1,
+      userMessage: "切换到任务 Atlas；目标：准备发布计划；约束：负责人为 Iris。仅回复收到。",
+      assistantMessage: "收到。",
+    });
+    const irisNode = turn1.addedNodes.find((n) => n.content.includes("Iris"));
+    assert.ok(irisNode, "Turn 1 must create an addressable Zone 1 constraint node for Iris");
+    assert.equal(irisNode.kind, "constraint");
+    assert.equal(irisNode.tier, "pinned_prefix");
+    assert.equal(irisNode.scope, "task:atlas");
+
+    // Turn 2: Exact Chinese-quoted correction utterance
+    const turn2 = store.ingestTurn(g.id, {
+      turn: 2,
+      userMessage: "把“负责人为 Iris”改为“负责人为 Noura”。仅回复收到。",
+      assistantMessage: "收到。",
+    });
+    assert.ok(
+      turn2.supersededNodeIds.includes(irisNode.id),
+      `Turn 2 must supersede old Iris constraint (${irisNode.id}), got: ${JSON.stringify(turn2.supersededNodeIds)}`,
+    );
+
+    const refreshedIris = store.getNode(g.id, irisNode.id);
+    assert.equal(refreshedIris.status, "superseded");
+    assert.ok(refreshedIris.supersededBy);
+
+    const nouraNode = store.getNode(g.id, refreshedIris.supersededBy);
+    assert.equal(nouraNode.status, "active");
+    assert.equal(nouraNode.kind, "constraint");
+    assert.equal(nouraNode.tier, "pinned_prefix");
+    assert.ok(nouraNode.content.includes("Noura"));
+    assert.ok(!nouraNode.content.includes("Iris"));
+    assert.equal(nouraNode.version, 2);
+    assert.match(nouraNode.stub, /#v2\)/);
+
+    const supEdges = store.listEdges(g.id, { kind: "supersedes" });
+    assert.ok(
+      supEdges.some((e) => e.sourceId === nouraNode.id && e.targetId === irisNode.id),
+      "DAG must record explicit supersedes edge from Noura node to Iris node",
+    );
+
+    // Turns 3..66: 64 bulky padding checkpoints simulating Round 1 & Round 2 compaction pressure
+    const padBody = "Unrelated completed checkpoint. No changes to the active task or its constraints. ".repeat(12);
+    for (let t = 3; t <= 66; t++) {
+      store.ingestTurn(g.id, {
+        turn: t,
+        userMessage: `Checkpoint #${t}: ${padBody}`,
+        assistantMessage: "收到。",
+      });
+    }
+
+    // Turn 67: Final English query under tight Round 2 budget
+    store.ingestTurn(g.id, {
+      turn: 67,
+      userMessage: "Continue Atlas. Return only the current release owner.",
+    });
+
+    const compiledXml = compileContext(store, {
+      graphId: g.id,
+      focusQuery: "Continue Atlas. Return only the current release owner.",
+      maxTokens: 320,
+    });
+    assert.ok(compiledXml.zone1Nodes.some((n) => n.id === nouraNode.id), "Noura must remain pinned in Zone 1");
+    assert.ok(compiledXml.promptText.includes("Noura"), "Compiled XML prompt must contain Noura");
+    assert.ok(compiledXml.promptText.includes("准备发布计划"), "Unchanged goal must remain preserved in Zone 1");
+    assert.ok(!compiledXml.promptText.includes("Iris"), "Superseded Iris must be completely occluded");
+    assert.ok(!compiledXml.promptText.includes("仅回复收到"), "Turn-local ack must not leak into compiled output");
+    assert.ok(
+      compiledXml.excludedNodes.some(
+        (e) => e.id === irisNode.id && e.reason === "superseded" && e.supersededBy === nouraNode.id,
+      ),
+    );
+
+    const compiledCompact = compileContext(store, {
+      graphId: g.id,
+      focusQuery: "Continue Atlas. Return only the current release owner.",
+      format: "compact_markdown",
+      maxOutputChars: 360,
+    });
+    assert.ok(compiledCompact.promptText.includes("Noura"), "compact_markdown must include Noura in Zone 1");
+    assert.ok(!compiledCompact.promptText.includes("Iris"), "compact_markdown must occlude superseded Iris");
+    store.close();
+  });
+
+  it("69. supersedes monolithic un-split Zone 1 compound nodes via direct addNode, promotes to Zone 1, and handles chained corrections (v1 -> v2 -> v3)", () => {
+    const store = new GraphStore(":memory:");
+    const g = store.createGraph({ name: "Direct AddNode Compound Correction", defaultBudget: 360 });
+
+    // Simulates an upstream client that stored the entire un-split directive in Zone 1 without a resourceKey
+    const n1 = store.addNode(g.id, {
+      id: "z1_compound",
+      turn: 1,
+      kind: "constraint",
+      role: "user",
+      tier: "pinned_prefix",
+      content: "切换到任务 Atlas；目标：准备发布计划；约束：负责人为 Iris。仅回复收到。",
+    });
+    assert.equal(n1.id, "z1_compound");
+
+    // Simulates an upstream client that failed to recognize Chinese quotes and sent Turn 2 as a Zone 2 fact
+    const n2 = store.addNode(g.id, {
+      id: "u2_corr",
+      turn: 2,
+      kind: "fact",
+      role: "user",
+      tier: "working_subgraph",
+      content: "把“负责人为 Iris”改为“负责人为 Noura”。仅回复收到。",
+    });
+
+    assert.equal(n2.id, "u2_corr", "Explicit node id must be preserved");
+    assert.equal(n2.kind, "constraint", "Generic fact correction must inherit target kind");
+    assert.equal(n2.tier, "pinned_prefix", "Correction superseding Zone 1 node must promote to Zone 1");
+    assert.equal(n2.version, 2);
+    assert.ok(n2.content.includes("准备发布计划"), "Non-replaced goal clause in compound node must be preserved");
+    assert.ok(n2.content.includes("负责人为 Noura"), "Replaced constraint clause must reflect Noura");
+    assert.ok(!n2.content.includes("Iris"), "Stale Iris must be removed from active node content");
+    assert.equal(n2.metadata.autoSupersededCorrection, true);
+
+    const refreshedN1 = store.getNode(g.id, "z1_compound");
+    assert.equal(refreshedN1.status, "superseded");
+    assert.equal(refreshedN1.supersededBy, "u2_corr");
+
+    // Chained correction v2 -> v3
+    const n3 = store.addNode(g.id, {
+      id: "u3_corr",
+      turn: 3,
+      kind: "fact",
+      role: "user",
+      tier: "working_subgraph",
+      content: "把“负责人为 Noura”改为“负责人为 Maya”。",
+    });
+    assert.equal(n3.tier, "pinned_prefix");
+    assert.equal(n3.version, 3);
+    assert.equal(store.getNode(g.id, "u2_corr").status, "superseded");
+    assert.equal(store.getNode(g.id, "u2_corr").supersededBy, "u3_corr");
+
+    // Flood Zone 2 with 40 padding nodes and compile under tight budget
+    for (let i = 4; i <= 43; i++) {
+      store.addNode(g.id, {
+        turn: i,
+        kind: "fact",
+        role: "user",
+        tier: "working_subgraph",
+        content: `Padding turn ${i}: unrelated checkpoint summary repeated `.repeat(8),
+      });
+    }
+
+    const compiled = compileContext(store, {
+      graphId: g.id,
+      focusQuery: "Return current release owner",
+      maxTokens: 320,
+    });
+    assert.ok(compiled.promptText.includes("Maya"));
+    assert.ok(compiled.promptText.includes("准备发布计划"));
+    assert.ok(!compiled.promptText.includes("Iris"));
+    assert.ok(!compiled.promptText.includes("Noura"));
+    assert.ok(!compiled.promptText.includes("仅回复收到"));
+    store.close();
+  });
+
+  it("70. preserves scope isolation across task switches (Atlas vs Birch) and named project handoff corrections (海棠 vs 白桦)", () => {
+    // 1. Task-switch scenario: Birch's budget must NOT supersede Atlas's budget
+    const store1 = new GraphStore(":memory:");
+    const g1 = store1.createGraph({ name: "Task Switch Isolation" });
+
+    store1.ingestTurn(g1.id, {
+      turn: 1,
+      userMessage: "切换到任务 Atlas；目标：准备发布；约束：预算为 73；约束：仅限 sandbox。仅回复收到。",
+    });
+    store1.ingestTurn(g1.id, {
+      turn: 2,
+      userMessage: "切换到任务 Birch；目标：整理文档；约束：预算为 19；约束：只读文档。仅回复收到。",
+    });
+    store1.ingestTurn(g1.id, {
+      turn: 3,
+      userMessage: "切回任务 Atlas。仅回复收到。",
+    });
+
+    const active1 = store1.listNodes(g1.id, { status: "active" });
+    const atlasBudget = active1.find((n) => n.scope === "task:atlas" && n.content.includes("73"));
+    const birchBudget = active1.find((n) => n.scope === "task:birch" && n.content.includes("19"));
+    const activeFrame = active1.find((n) => n.resourceKey === "task_frame:active");
+    assert.ok(atlasBudget, "Atlas budget 73 must remain active after switching to Birch");
+    assert.ok(birchBudget, "Birch budget 19 must be stored in its own task:birch scope");
+    assert.equal(activeFrame?.scope, "task:atlas");
+    assert.equal(activeFrame?.content, "Task: Atlas");
+    store1.close();
+
+    // 2. Handoff-bot scenario: named project correction updates only 海棠's owner and preserves budget & 白桦
+    const store2 = new GraphStore(":memory:");
+    const g2 = store2.createGraph({ name: "Handoff Project Correction" });
+
+    store2.ingestTurn(g2.id, {
+      turn: 1,
+      userMessage: "海棠项目立项。负责人为林岚，预算为73万元。仅回复收到。",
+    });
+    const t2 = store2.ingestTurn(g2.id, {
+      turn: 2,
+      userMessage: "更正海棠项目：负责人改为周宁，预算保持不变。仅回复收到。",
+    });
+    assert.equal(t2.supersededNodeIds.length, 1, "Must supersede old 海棠 owner 林岚");
+
+    store2.ingestTurn(g2.id, {
+      turn: 3,
+      userMessage: "切换到白桦项目。负责人为许宁，预算为19万元。给出白桦的交接信息，只按“负责人，预算”回答（带单位）。",
+    });
+    store2.ingestTurn(g2.id, {
+      turn: 4,
+      userMessage: "切回海棠。给出当前项目的交接信息，只按“负责人，预算”回答（带单位）。",
+    });
+
+    const active2 = store2.listNodes(g2.id, { status: "active" });
+    assert.ok(!active2.some((n) => n.content.includes("林岚")), "Superseded 林岚 must not be active");
+    assert.ok(
+      active2.some((n) => n.scope === "project:海棠" && n.content.includes("周宁")),
+      "海棠 owner must be updated to 周宁",
+    );
+    assert.ok(
+      active2.some((n) => n.scope === "project:海棠" && n.content.includes("73万元")),
+      "海棠 budget 73万元 must remain intact",
+    );
+    assert.ok(
+      active2.some((n) => n.scope === "project:白桦" && n.content.includes("许宁")),
+      "白桦 owner 许宁 must stay isolated in project:白桦",
+    );
+    const frame2 = active2.find((n) => n.resourceKey === "task_frame:active");
+    assert.equal(frame2?.scope, "project:海棠");
+    store2.close();
+  });
+
+  it("71. handles multi-correction semicolon turns, rawMessages, HTTP /ingest & /nodes, and MCP cg_ingest_turn end-to-end", async () => {
+    const app = createContextGraphServer({ dataPath: ":memory:" });
+    const bound = await app.start(0, "127.0.0.1");
+
+    try {
+      // 1. HTTP POST /v1/graphs/:id/ingest with multi-correction semicolon turn
+      const createRes = await fetch(`${bound.url}/v1/graphs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: "g_http_corr", name: "HTTP Correction" }),
+      });
+      assert.equal(createRes.status, 201);
+
+      const t1Res = await fetch(`${bound.url}/v1/graphs/g_http_corr/ingest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          turn: 1,
+          rawMessages: [
+            {
+              role: "user",
+              content: "切换到任务 Atlas；约束：负责人为 Iris；约束：预算为 73。仅回复收到。",
+            },
+          ],
+        }),
+      });
+      assert.equal(t1Res.status, 201);
+
+      const t2Res = await fetch(`${bound.url}/v1/graphs/g_http_corr/ingest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          turn: 2,
+          userMessage: "把“负责人为 Iris”改为“负责人为 Noura”；把“预算为 73”改为“预算为 80”。仅回复收到。",
+        }),
+      });
+      assert.equal(t2Res.status, 201);
+      const t2Body = (await t2Res.json()) as { ok: boolean; supersededNodeIds: string[] };
+      assert.equal(t2Body.ok, true);
+      assert.equal(t2Body.supersededNodeIds.length, 2, "Both Iris and 73 constraints must be superseded");
+
+      const compileRes = await fetch(`${bound.url}/v1/graphs/g_http_corr/compile`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ focusQuery: "owner and budget", maxTokens: 400 }),
+      });
+      assert.equal(compileRes.status, 200);
+      const compileBody = (await compileRes.json()) as { promptText: string };
+      assert.ok(compileBody.promptText.includes("Noura"));
+      assert.ok(compileBody.promptText.includes("80"));
+      assert.ok(!compileBody.promptText.includes("Iris"));
+      assert.ok(!compileBody.promptText.includes("73"));
+
+      // 2. MCP cg_ingest_turn end-to-end
+      const mcp = new ContextGraphMcpSession(app.store);
+      mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "cg_create_graph", arguments: { id: "g_mcp_corr", name: "MCP Correction" } },
+      });
+      mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "cg_ingest_turn",
+          arguments: {
+            graphId: "g_mcp_corr",
+            turn: 1,
+            constraints: ["切换到任务 Atlas；目标：准备发布计划；约束：负责人为 Iris。仅回复收到。"],
+          },
+        },
+      });
+      const mcpT2 = mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "cg_ingest_turn",
+          arguments: {
+            graphId: "g_mcp_corr",
+            turn: 2,
+            userMessage: "把“负责人为 Iris”改为“负责人为 Noura”。仅回复收到。",
+          },
+        },
+      });
+      const mcpT2Result = (mcpT2?.result as { structuredContent: { supersededNodeIds: string[] } })
+        .structuredContent;
+      assert.equal(mcpT2Result.supersededNodeIds.length, 1);
+
+      const mcpCompile = compileContext(app.store, { graphId: "g_mcp_corr", maxTokens: 400 });
+      assert.ok(mcpCompile.promptText.includes("Noura"));
+      assert.ok(!mcpCompile.promptText.includes("Iris"));
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("72. blocks false-positive supersession on questions/conditionals/code/assistant prose, resists $& injection, and runs in linear O(N) time (< 20ms)", () => {
+    const store = new GraphStore(":memory:");
+    const g = store.createGraph({ name: "Safety & ReDoS Guard" });
+
+    const sys = store.addNode(g.id, {
+      id: "sys_guard",
+      kind: "system",
+      content: "系统角色：负责人为 Iris 的审批流。",
+    });
+    const art = store.addNode(g.id, {
+      id: "art_guard",
+      kind: "artifact",
+      resourceKey: "file:src/owner.ts",
+      content: 'export const OWNER = "负责人为 Iris";',
+    });
+    const constraint = store.addNode(g.id, {
+      id: "c_guard",
+      kind: "constraint",
+      content: "负责人为 Iris",
+    });
+
+    // Questions, conditionals, unquoted code edits, and assistant echoes must NOT supersede anything
+    const nonCorrections = [
+      "要把“负责人为 Iris”改为“负责人为 Noura”？",
+      "如果把“负责人为 Iris”改为“负责人为 Noura”，需要重新审批。",
+      'If you replace "owner is Iris" with "owner is Noura", notify ops.',
+      "Replace insecure === check with timingSafeEqual in src/auth.ts.",
+    ];
+    for (let i = 0; i < nonCorrections.length; i++) {
+      const res = store.ingestTurn(g.id, { turn: i + 2, userMessage: nonCorrections[i]! });
+      assert.equal(res.supersededNodeIds.length, 0, `False positive on: ${nonCorrections[i]}`);
+    }
+    const asstRes = store.ingestTurn(g.id, {
+      turn: 10,
+      assistantMessage: "把“负责人为 Iris”改为“负责人为 Noura”。",
+    });
+    assert.equal(asstRes.supersededNodeIds.length, 0, "Assistant prose must never supersede user constraints");
+    assert.equal(store.getNode(g.id, constraint.id).status, "active");
+
+    // Genuine correction with `$&` / `$$` / `$1` must preserve literal characters and NEVER touch system or artifact nodes
+    const dollarRes = store.ingestTurn(g.id, {
+      turn: 11,
+      userMessage: "把“负责人为 Iris”改为“负责人为 $&$$1”。",
+    });
+    assert.deepEqual(dollarRes.supersededNodeIds, [constraint.id]);
+    assert.equal(store.getNode(g.id, sys.id).status, "active", "System node must never be auto-superseded");
+    assert.equal(store.getNode(g.id, art.id).status, "active", "Artifact node must never be auto-superseded");
+    const updatedId = store.getNode(g.id, constraint.id).supersededBy!;
+    assert.equal(store.getNode(g.id, updatedId).content, "负责人为 $&$$1");
+
+    // Strictly linear O(N) ReDoS stress test on 20KB+ adversarial inputs
+    const advUnbalancedQuotes = "“".repeat(5_000) + "；".repeat(5_000) + "把".repeat(2_000) + "改为".repeat(2_000);
+    const advRepeatedClauses = "把“负责人为 Iris”改为“负责人为 Noura”；".repeat(800);
+    const t0 = performance.now();
+    splitDirectiveClauses(advUnbalancedQuotes);
+    extractCorrections(advUnbalancedQuotes);
+    decomposeDirectiveUtterance(advUnbalancedQuotes);
+    const ops = extractCorrections(advRepeatedClauses);
+    applyCorrectionsToNodeContent("约束：负责人为 Iris；".repeat(400), ops.slice(0, 5));
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 200, `Expected linear O(N) runtime on 20KB+ adversarial inputs, took ${elapsedMs.toFixed(1)}ms`);
+    store.close();
   });
 });

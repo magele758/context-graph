@@ -1,6 +1,7 @@
 export * from "./types.ts";
 export * from "./vector.ts";
 export * from "./excerpt.ts";
+export * from "./correction.ts";
 export * from "./artifact-engine.ts";
 export * from "./graph-store.ts";
 export * from "./compiler.ts";
