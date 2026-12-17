@@ -219,6 +219,20 @@ export const MCP_TOOLS = [
       required: ["graphId"],
     },
   },
+  {
+    name: "cg_expand_node",
+    description:
+      "Read a node's original content without modifying compiled tokens or the Zone 1 prefix. Retracted nodes are returned with status \"retracted\".",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        graphId: { type: "string" },
+        nodeId: { type: "string" },
+      },
+      required: ["graphId", "nodeId"],
+    },
+  },
 ] as const;
 
 export class ContextGraphMcpSession {
@@ -470,6 +484,11 @@ export class ContextGraphMcpSession {
         const includeInactive = args.includeInactive !== false;
         const mermaid = this.store.toMermaid(graphId, { includeInactive });
         return { ok: true, graphId, mermaid };
+      }
+      case "cg_expand_node": {
+        const graphId = String(args.graphId ?? "");
+        const nodeId = String(args.nodeId ?? "");
+        return this.store.expandNode(graphId, nodeId);
       }
       default:
         throw new ContextGraphError(`Unknown MCP tool '${name}'`, "UNKNOWN_TOOL", 400);

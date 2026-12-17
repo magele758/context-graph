@@ -461,9 +461,15 @@ export function createContextGraphServer(
           return;
         }
 
-        const nodePatchMatch = subPath.match(/^nodes\/([^/]+)$/);
-        if (nodePatchMatch && method === "PATCH") {
-          const nodeId = decodeURIComponent(nodePatchMatch[1]!);
+        const nodeItemMatch = subPath.match(/^nodes\/([^/]+)$/);
+        if (nodeItemMatch && method === "GET") {
+          const nodeId = decodeURIComponent(nodeItemMatch[1]!);
+          const expanded = store.expandNode(graphId, nodeId);
+          sendJson(res, 200, { ok: true, ...expanded }, origin);
+          return;
+        }
+        if (nodeItemMatch && method === "PATCH") {
+          const nodeId = decodeURIComponent(nodeItemMatch[1]!);
           const body = await readJsonBody(req);
           const node = store.updateNode(graphId, nodeId, body as unknown as UpdateNodePatch);
           sendJson(res, 200, { ok: true, node }, origin);

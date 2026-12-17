@@ -99,6 +99,8 @@ export interface GraphNode {
   supersededBy: string | null;
   embedding: number[];
   metadata: Record<string, unknown>;
+  /** Byte-stable Zone 1 render captured the first time the node was compiled. */
+  frozenRender: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -122,6 +124,14 @@ export interface AddNodeInput {
   summarizes?: string[];
   elaborates?: string[];
   conflictsWith?: string[];
+}
+
+export interface ExpandedNode {
+  nodeId: string;
+  content: string;
+  version: number;
+  status: NodeStatus;
+  resourceKey: string | null;
 }
 
 export interface UpdateNodePatch {
