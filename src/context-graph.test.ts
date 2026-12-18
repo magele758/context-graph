@@ -636,7 +636,7 @@ describe("MCP JSON-RPC 2.0 Server & Stdio Transport", () => {
       id: 2,
       method: "tools/list",
     }) as { result: { tools: typeof MCP_TOOLS } };
-    assert.equal(listResp.result.tools.length, 7);
+    assert.equal(listResp.result.tools.length, 8);
     const names = listResp.result.tools.map((t) => t.name);
     assert.deepEqual(names, [
       "cg_create_graph",
@@ -646,6 +646,7 @@ describe("MCP JSON-RPC 2.0 Server & Stdio Transport", () => {
       "cg_ingest_artifacts",
       "cg_compile_context",
       "cg_export_mermaid",
+      "cg_expand_node",
     ]);
     store.close();
   });
@@ -1093,7 +1094,7 @@ describe("Bearer Auth, Fail-Closed Protection & Streamable HTTP /mcp", () => {
       assert.equal(notifRes.status, 202);
       assert.equal(await notifRes.text(), "");
 
-      // 3. POST /mcp tools/list -> 200 with all 7 tools
+      // 3. POST /mcp tools/list -> 200 with all 8 tools
       const listRes = await fetch(`${bound.url}/mcp`, {
         method: "POST",
         headers: sessionHeaders,
@@ -1107,7 +1108,7 @@ describe("Bearer Auth, Fail-Closed Protection & Streamable HTTP /mcp", () => {
       const listBody = (await listRes.json()) as {
         result: { tools: Array<{ name: string }> };
       };
-      assert.equal(listBody.result.tools.length, 7);
+      assert.equal(listBody.result.tools.length, 8);
       assert.ok(listBody.result.tools.some((t) => t.name === "cg_create_graph"));
       assert.ok(listBody.result.tools.some((t) => t.name === "cg_ingest_turn"));
       assert.ok(listBody.result.tools.some((t) => t.name === "cg_ingest_artifacts"));
@@ -2021,7 +2022,7 @@ describe("v0.2 HTTP /ingest-artifacts, Compile Formats & MCP Tool Annotations E2
       };
 
       const tools = listBody.result.tools;
-      assert.equal(tools.length, 7);
+      assert.equal(tools.length, 8);
       const byName = new Map(tools.map((t) => [t.name, t]));
       assert.ok(byName.has("cg_ingest_artifacts"));
 
@@ -2033,6 +2034,7 @@ describe("v0.2 HTTP /ingest-artifacts, Compile Formats & MCP Tool Annotations E2
       assert.equal(byName.get("cg_ingest_artifacts")?.annotations?.readOnlyHint, false);
       assert.equal(byName.get("cg_compile_context")?.annotations?.readOnlyHint, true);
       assert.equal(byName.get("cg_export_mermaid")?.annotations?.readOnlyHint, true);
+      assert.equal(byName.get("cg_expand_node")?.annotations?.readOnlyHint, true);
 
       // End-to-end tools/call workflow with cg_ingest_artifacts + compact_markdown compile
       const createRes = await fetch(`${bound.url}/mcp`, {
@@ -4997,6 +4999,251 @@ describe("v0.2.7 Semicolon Clause Splitting, Chinese Quote Normalization & Corre
     applyCorrectionsToNodeContent("约束：负责人为 Iris；".repeat(400), ops.slice(0, 5));
     const elapsedMs = performance.now() - t0;
     assert.ok(elapsedMs < 200, `Expected linear O(N) runtime on 20KB+ adversarial inputs, took ${elapsedMs.toFixed(1)}ms`);
+    store.close();
+  });
+});
+
+function zone1Section(prompt: string): string {
+  const endMarker = "</zone_1_stable_prefix>";
+  const end = prompt.indexOf(endMarker);
+  assert.ok(end > 0, "prompt must contain Zone 1 closer");
+  return prompt.slice(0, end + endMarker.length);
+}
+
+describe("P0 frozen Zone 1 prefix and stub expand handle", () => {
+  it("72. keeps the first Zone 1 byte prefix when a middle constraint is revised", () => {
+    const store = new GraphStore(":memory:");
+    const g = store.createGraph({ name: "Frozen Zone 1 Revision", defaultBudget: 1600 });
+    store.addNode(g.id, {
+      id: "c_a",
+      kind: "constraint",
+      tier: "pinned_prefix",
+      resourceKey: "constraint:a",
+      content: "CONSTRAINT-A: keep alpha stable.",
+    });
+    store.addNode(g.id, {
+      id: "c_mid",
+      kind: "constraint",
+      tier: "pinned_prefix",
+      resourceKey: "constraint:mid",
+      content: "CONSTRAINT-B: owner is Iris.",
+    });
+    store.addNode(g.id, {
+      id: "c_c",
+      kind: "constraint",
+      tier: "pinned_prefix",
+      resourceKey: "constraint:c",
+      content: "CONSTRAINT-C: integer cents only.",
+    });
+
+    const first = compileContext(store, {
+      graphId: g.id,
+      focusQuery: "review constraints",
+      maxTokens: 800,
+    });
+    assert.equal(first.zone1Nodes.length, 3);
+    const section = zone1Section(first.promptText);
+    assert.ok(section.includes("owner is Iris."));
+    assert.equal(first.zone1Nodes.map((n) => n.id).join(","), "c_a,c_mid,c_c");
+
+    store.addNode(g.id, {
+      id: "c_mid_v2",
+      kind: "constraint",
+      tier: "pinned_prefix",
+      resourceKey: "constraint:mid",
+      content: "CONSTRAINT-B: owner is Noura.",
+    });
+
+    const second = compileContext(store, {
+      graphId: g.id,
+      focusQuery: "review constraints",
+      maxTokens: 800,
+    });
+    const lcp = longestCommonPrefixLength(first.tokenIds, second.tokenIds);
+    assert.ok(
+      lcp >= tokenizeToIds(section).length,
+      `LCP ${lcp} must cover the first Zone 1 section (${tokenizeToIds(section).length})`,
+    );
+    assert.equal(second.promptText.slice(0, section.length), section);
+    const rest = second.promptText.slice(section.length);
+    assert.match(rest, /^\n<revision of="c_mid" v="2">/);
+    assert.ok(rest.includes("owner is Noura."));
+    assert.ok(!second.zone1Nodes.some((n) => n.id === "c_mid"));
+    assert.ok(second.zone1Nodes.some((n) => n.id === "c_mid_v2"));
+    assert.ok(
+      second.excludedNodes.some(
+        (e) => e.id === "c_mid" && e.reason === "superseded" && e.supersededBy === "c_mid_v2",
+      ),
+    );
+    assert.equal(store.getNode(g.id, "c_mid").frozenRender?.includes("owner is Iris."), true);
+    store.close();
+  });
+
+  it("73. does not promote a new task_frame into Zone 1 after the frozen prefix exceeds zone1Cap", () => {
+    const store = new GraphStore(":memory:");
+    const g = store.createGraph({ name: "Zone1 Cap", defaultBudget: 400 });
+    store.addNode(g.id, {
+      id: "c_big",
+      kind: "constraint",
+      tier: "pinned_prefix",
+      content: `RULE ${"RULE ".repeat(200)}`,
+    });
+    const first = compileContext(store, { graphId: g.id, maxTokens: 400, recordCacheState: false });
+    const cap = Math.floor(400 * 0.45);
+    assert.ok(first.kvCache.zone1Tokens > cap, `zone1 ${first.kvCache.zone1Tokens} should exceed cap ${cap}`);
+    const section = zone1Section(first.promptText);
+
+    store.addNode(g.id, {
+      id: "tf_new",
+      kind: "task_frame",
+      tier: "stable_frame",
+      content: "TASKFRAME_KEEP_ZONE2",
+    });
+    const second = compileContext(store, { graphId: g.id, maxTokens: 400, recordCacheState: false });
+    assert.equal(second.promptText.slice(0, section.length), section);
+    assert.ok(!second.zone1Nodes.some((n) => n.id === "tf_new"));
+    assert.ok(
+      second.zone2Nodes.some((n) => n.id === "tf_new") ||
+        second.excludedNodes.some((e) => e.id === "tf_new" && e.reason === "budget_pruned"),
+    );
+    assert.equal(store.getNode(g.id, "c_big").frozenRender, first.zone1Nodes[0]?.renderedText);
+    store.close();
+  });
+
+  it("74. expands stub nodes without touching Zone 1 tokens, including retracted nodes", async () => {
+    const store = new GraphStore(":memory:");
+    const g = store.createGraph({ id: "gx_expand", name: "Stub Expand", defaultBudget: 2000 });
+    const zone1Content = "CONSTRAINT-KEEP: never drop the frozen prefix.";
+    store.addNode(g.id, {
+      id: "z1_rule",
+      kind: "constraint",
+      content: zone1Content,
+    });
+    const longSummary = "S".repeat(800);
+    for (let i = 1; i <= 4; i++) {
+      store.addNode(g.id, {
+        id: `mod_${i}`,
+        kind: "artifact",
+        resourceKey: `file:src/mod_${i}.ts`,
+        content: `export function serviceModule${i}() {\n${"  const line = 1;\n".repeat(80)}  return ${i};\n}`,
+        summary: `${longSummary} serviceModule${i}`,
+      });
+    }
+
+    const tight = compileContext(store, {
+      graphId: g.id,
+      focusQuery: "serviceModule1",
+      maxTokens: 160,
+    });
+    const stub = tight.zone2Nodes.find((n) => n.lod === "stub");
+    assert.ok(stub, "tight budget must emit at least one stub");
+    const handle = `[expand cg_expand_node graph=${g.id} node=${stub.id}]`;
+    assert.ok(stub.renderedText.includes(handle), stub.renderedText);
+    assert.ok(tight.promptText.includes(handle));
+
+    const original = store.getNode(g.id, stub.id);
+    const tokensBefore = store.getGraph(g.id).lastCompiledTokenIds.slice();
+    const rpc = handleMcpJsonRpc(store, {
+      jsonrpc: "2.0",
+      id: 41,
+      method: "tools/call",
+      params: {
+        name: "cg_expand_node",
+        arguments: { graphId: g.id, nodeId: stub.id },
+      },
+    }) as {
+      result: {
+        isError?: boolean;
+        structuredContent: {
+          nodeId: string;
+          content: string;
+          version: number;
+          status: string;
+          resourceKey: string | null;
+        };
+      };
+    };
+    assert.equal(rpc.result.isError, false);
+    assert.equal(rpc.result.structuredContent.nodeId, stub.id);
+    assert.equal(rpc.result.structuredContent.content, original.content);
+    assert.equal(rpc.result.structuredContent.version, original.version);
+    assert.equal(rpc.result.structuredContent.status, "active");
+    assert.equal(rpc.result.structuredContent.resourceKey, original.resourceKey);
+    assert.deepEqual(store.getGraph(g.id).lastCompiledTokenIds, tokensBefore);
+
+    const app = createContextGraphServer({ store, port: 0 });
+    const bound = await app.start(0, "127.0.0.1");
+    try {
+      const res = await fetch(`${bound.url}/v1/graphs/${g.id}/nodes/${encodeURIComponent(stub.id)}`);
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as {
+        ok: boolean;
+        nodeId: string;
+        content: string;
+        version: number;
+        status: string;
+        resourceKey: string | null;
+      };
+      assert.equal(body.ok, true);
+      assert.equal(body.nodeId, stub.id);
+      assert.equal(body.content, original.content);
+      assert.equal(body.status, "active");
+      assert.equal(body.resourceKey, original.resourceKey);
+    } finally {
+      await app.close();
+    }
+    assert.deepEqual(store.getGraph(g.id).lastCompiledTokenIds, tokensBefore);
+
+    const section = zone1Section(tight.promptText);
+    const zone1Len = tokenizeToIds(section).length;
+    const again = compileContext(store, {
+      graphId: g.id,
+      focusQuery: "serviceModule1",
+      maxTokens: 160,
+    });
+    assert.deepEqual(again.tokenIds.slice(0, zone1Len), tight.tokenIds.slice(0, zone1Len));
+    assert.equal(again.promptText.slice(0, section.length), section);
+
+    store.ingestTurn(g.id, { turn: 2, retractNodeIds: ["z1_rule"] });
+    const retractedRpc = handleMcpJsonRpc(store, {
+      jsonrpc: "2.0",
+      id: 42,
+      method: "tools/call",
+      params: {
+        name: "cg_expand_node",
+        arguments: { graphId: g.id, nodeId: "z1_rule" },
+      },
+    }) as {
+      result: {
+        structuredContent: { content: string; status: string; nodeId: string };
+      };
+    };
+    assert.equal(retractedRpc.result.structuredContent.status, "retracted");
+    assert.equal(retractedRpc.result.structuredContent.content, zone1Content);
+    assert.deepEqual(store.getGraph(g.id).lastCompiledTokenIds, again.tokenIds);
+
+    const httpApp = createContextGraphServer({ store, port: 0 });
+    const httpBound = await httpApp.start(0, "127.0.0.1");
+    try {
+      const res = await fetch(`${httpBound.url}/v1/graphs/${g.id}/nodes/z1_rule`);
+      const body = (await res.json()) as { status: string; content: string };
+      assert.equal(body.status, "retracted");
+      assert.equal(body.content, zone1Content);
+    } finally {
+      await httpApp.close();
+    }
+
+    const afterRetract = compileContext(store, {
+      graphId: g.id,
+      focusQuery: "serviceModule1",
+      maxTokens: 160,
+    });
+    assert.equal(store.getNode(g.id, "z1_rule").status, "retracted");
+    assert.ok(!afterRetract.zone1Nodes.some((n) => n.id === "z1_rule"));
+    assert.ok(
+      afterRetract.excludedNodes.some((e) => e.id === "z1_rule" && e.reason === "retracted"),
+    );
+    assert.equal(afterRetract.promptText.slice(0, section.length), section);
     store.close();
   });
 });

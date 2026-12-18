@@ -104,10 +104,151 @@ function selectLodBody(node: GraphNode, lod: LodLevel): string {
  * Deterministic, timestamp-free node block formatter so identical (node, lod)
  * sequences produce 100% identical token IDs across compilation turns.
  */
+export function stubExpandHandle(node: Pick<GraphNode, "graphId" | "id">): string {
+  return `[expand cg_expand_node graph=${node.graphId} node=${node.id}]`;
+}
+
 export function renderCanonicalNodeBlock(node: GraphNode, lod: LodLevel): string {
   const resAttr = node.resourceKey ? ` resource="${node.resourceKey}" v="${node.version}"` : "";
-  const body = selectLodBody(node, lod);
+  const body = lod === "stub" ? stubExpandHandle(node) : selectLodBody(node, lod);
   return `<node id="${node.id}" kind="${node.kind}" scope="${node.scope}" lod="${lod}"${resAttr}>\n${body}\n</node>`;
+}
+
+interface PlannedZone1Block {
+  node: GraphNode;
+  lod: LodLevel;
+  renderedText: string;
+  tokens: number;
+  placement: "inside" | "outside";
+  emitEntry: boolean;
+}
+
+function frozenRevisionTargetId(
+  node: GraphNode,
+  edges: readonly GraphEdge[],
+  byId: ReadonlyMap<string, GraphNode>,
+): string | null {
+  let best: GraphNode | null = null;
+  for (const edge of edges) {
+    if (edge.kind !== "supersedes" || edge.sourceId !== node.id) continue;
+    const target = byId.get(edge.targetId);
+    if (!target?.frozenRender || !isZone1Tier(target.tier)) continue;
+    if (!best || target.seq < best.seq) best = target;
+  }
+  return best?.id ?? null;
+}
+
+function lodOfFrozenRender(text: string): LodLevel {
+  const match = / lod="(full|summary|stub)"/.exec(text);
+  if (match?.[1] === "summary" || match?.[1] === "stub") return match[1];
+  return "full";
+}
+
+function planZone1Blocks(args: {
+  nodes: readonly GraphNode[];
+  edges: readonly GraphEdge[];
+  zone1Candidates: readonly GraphNode[];
+  zone1Cap: number;
+  maxTokens: number;
+  render: (node: GraphNode, lod: LodLevel) => { text: string; tokens: number };
+}): {
+  blocks: PlannedZone1Block[];
+  zone1Tokens: number;
+  demotedTaskFrames: GraphNode[];
+  freezeWrites: Array<{ id: string; text: string }>;
+} {
+  const byId = new Map(args.nodes.map((n) => [n.id, n]));
+  const frozenSpine = args.nodes
+    .filter(
+      (n) => isZone1Tier(n.tier) && typeof n.frozenRender === "string" && n.frozenRender.length > 0,
+    )
+    .sort((a, b) => a.seq - b.seq);
+  const frozenIds = new Set(frozenSpine.map((n) => n.id));
+  const fresh = args.zone1Candidates
+    .filter((n) => !frozenIds.has(n.id))
+    .sort((a, b) => a.seq - b.seq);
+
+  const frozenTokens = frozenSpine.reduce((sum, n) => sum + countTokens(n.frozenRender!) + 1, 0);
+  const demotedTaskFrames: GraphNode[] = [];
+  const admitted: GraphNode[] = [];
+  const overFrozenCap = frozenSpine.length > 0 && frozenTokens > args.zone1Cap;
+  for (const node of fresh) {
+    const revising = frozenRevisionTargetId(node, args.edges, byId) !== null;
+    if (overFrozenCap && node.kind === "task_frame" && !revising) {
+      demotedTaskFrames.push(node);
+      continue;
+    }
+    admitted.push(node);
+  }
+
+  const lodById = new Map<string, LodLevel>();
+  let running = frozenTokens;
+  for (const node of admitted) {
+    lodById.set(node.id, "full");
+    running += args.render(node, "full").tokens;
+  }
+  if (running > args.zone1Cap) {
+    for (const node of admitted) {
+      if (running <= args.zone1Cap) break;
+      if (node.tier !== "stable_frame") continue;
+      const delta = args.render(node, "full").tokens - args.render(node, "summary").tokens;
+      if (delta > 0) {
+        lodById.set(node.id, "summary");
+        running -= delta;
+      }
+    }
+  }
+  if (running > args.maxTokens - 32) {
+    for (const node of admitted) {
+      if (running <= args.maxTokens - 32) break;
+      const curr = lodById.get(node.id)!;
+      if (curr === "stub") continue;
+      const delta = args.render(node, curr).tokens - args.render(node, "stub").tokens;
+      if (delta > 0) {
+        lodById.set(node.id, "stub");
+        running -= delta;
+      }
+    }
+  }
+
+  const blocks: PlannedZone1Block[] = [];
+  for (const node of frozenSpine) {
+    const text = node.frozenRender!;
+    blocks.push({
+      node,
+      lod: lodOfFrozenRender(text),
+      renderedText: text,
+      tokens: countTokens(text) + 1,
+      placement: text.startsWith("<revision ") ? "outside" : "inside",
+      emitEntry: node.status === "active",
+    });
+  }
+
+  const freezeWrites: Array<{ id: string; text: string }> = [];
+  for (const node of admitted) {
+    const lod = lodById.get(node.id)!;
+    const revOf = frozenRevisionTargetId(node, args.edges, byId);
+    const inner = args.render(node, lod).text;
+    const renderedText = revOf
+      ? `<revision of="${revOf}" v="${node.version}">\n${inner}\n</revision>`
+      : inner;
+    blocks.push({
+      node,
+      lod,
+      renderedText,
+      tokens: revOf ? countTokens(renderedText) + 1 : args.render(node, lod).tokens,
+      placement: revOf ? "outside" : "inside",
+      emitEntry: true,
+    });
+    freezeWrites.push({ id: node.id, text: renderedText });
+  }
+
+  return {
+    blocks,
+    zone1Tokens: blocks.reduce((sum, block) => sum + block.tokens, 0),
+    demotedTaskFrames,
+    freezeWrites,
+  };
 }
 
 function buildForwardResolutionMap(nodes: readonly GraphNode[]): Map<string, GraphNode | null> {
@@ -1565,42 +1706,14 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
     return entry[lod];
   };
 
-  // Step 2: Compile Zone 1 within zone1BudgetCap
+  // Zone 1 LOD is finalized after the compact-markdown early return so that
+  // format does not freeze canonical XML bytes. Frozen renders are replayed
+  // verbatim; unfrozen stable_frame nodes may still drop LOD on first emit.
   const zone1Cap = Math.floor(maxTokens * zone1MaxRatio);
-  const zone1Lod = new Map<string, LodLevel>();
   let zone1Tokens = 0;
-  for (const n of zone1Candidates) {
-    zone1Lod.set(n.id, "full");
-    zone1Tokens += getRendered(n, "full").tokens;
-  }
-
-  if (zone1Tokens > zone1Cap) {
-    // Gracefully compress older stable_frame nodes first, preserving exact seq order
-    for (const n of zone1Candidates) {
-      if (zone1Tokens <= zone1Cap) break;
-      if (n.tier === "stable_frame") {
-        const delta = getRendered(n, "full").tokens - getRendered(n, "summary").tokens;
-        if (delta > 0) {
-          zone1Lod.set(n.id, "summary");
-          zone1Tokens -= delta;
-        }
-      }
-    }
-  }
-  if (zone1Tokens > maxTokens - 32) {
-    // Extreme tiny-budget safety fallback
-    for (const n of zone1Candidates) {
-      if (zone1Tokens <= maxTokens - 32) break;
-      const curr = zone1Lod.get(n.id)!;
-      if (curr !== "stub") {
-        const delta = getRendered(n, curr).tokens - getRendered(n, "stub").tokens;
-        if (delta > 0) {
-          zone1Lod.set(n.id, "stub");
-          zone1Tokens -= delta;
-        }
-      }
-    }
-  }
+  let zone1Blocks: PlannedZone1Block[] = [];
+  let zone1InsideText = "";
+  let zone1OutsideText = "";
 
   // Step 3: Personalized PageRank over all active nodes
   const activeIndex = new Map<string, number>();
@@ -1854,6 +1967,33 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
     });
   }
 
+  const zone1Plan = planZone1Blocks({
+    nodes,
+    edges,
+    zone1Candidates,
+    zone1Cap,
+    maxTokens,
+    render: getRendered,
+  });
+  zone1Blocks = zone1Plan.blocks;
+  zone1Tokens = zone1Plan.zone1Tokens;
+  for (const demoted of zone1Plan.demotedTaskFrames) {
+    zone1IdSet.delete(demoted.id);
+    zone2ById.set(demoted.id, demoted);
+    zone2Candidates.push(demoted);
+  }
+  for (const write of zone1Plan.freezeWrites) {
+    store.freezeNodeRender(graph.id, write.id, write.text);
+  }
+  zone1InsideText = zone1Blocks
+    .filter((block) => block.placement === "inside")
+    .map((block) => block.renderedText)
+    .join("\n");
+  zone1OutsideText = zone1Blocks
+    .filter((block) => block.placement === "outside")
+    .map((block) => block.renderedText)
+    .join("\n");
+
   const rankedZone2 = [...zone2Candidates].sort((a, b) => utilityOf(b) - utilityOf(a));
 
   const wrapperSample =
@@ -1997,31 +2137,35 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
     }
   }
 
-  // Step 5: Canonical seq ASC serialization in both Zone 1 & Zone 2
+  // Step 5: Canonical seq ASC serialization in both Zone 1 & Zone 2.
+  // Inactive frozen blocks stay in the byte spine but are not re-admitted as active facts.
   const lodCounts: Record<LodLevel, number> = { full: 0, summary: 0, stub: 0 };
+  for (const block of zone1Blocks) {
+    if (block.emitEntry) lodCounts[block.lod]++;
+  }
 
-  const zone1Entries: CompiledNodeEntry[] = zone1Candidates.map((n) => {
-    const lod = zone1Lod.get(n.id)!;
-    lodCounts[lod]++;
-    const rendered = getRendered(n, lod);
-    return {
-      id: n.id,
-      seq: n.seq,
-      turn: n.turn,
-      kind: n.kind,
-      role: n.role,
-      tier: n.tier,
-      scope: n.scope,
-      zone: 1,
-      lod,
-      version: n.version,
-      resourceKey: n.resourceKey,
-      tokens: rendered.tokens,
-      activationScore: pprScoreById.get(n.id) ?? 0,
-      renderedText: rendered.text,
-      pulledByClosure: false,
-    };
-  });
+  const zone1Entries: CompiledNodeEntry[] = zone1Blocks
+    .filter((block) => block.emitEntry)
+    .map((block) => {
+      const n = block.node;
+      return {
+        id: n.id,
+        seq: n.seq,
+        turn: n.turn,
+        kind: n.kind,
+        role: n.role,
+        tier: n.tier,
+        scope: n.scope,
+        zone: 1 as const,
+        lod: block.lod,
+        version: n.version,
+        resourceKey: n.resourceKey,
+        tokens: block.tokens,
+        activationScore: pprScoreById.get(n.id) ?? 0,
+        renderedText: block.renderedText,
+        pulledByClosure: false,
+      };
+    });
 
   const selectedZone2Nodes = zone2Candidates.filter((n) => selectedZone2Lod.has(n.id));
   // Volatility-stratified canonical ordering inside Zone 2:
@@ -2092,11 +2236,16 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
           .join("\n")}\n</conflict_alerts>`
       : "";
 
-  const zone1Text = zone1Entries.map((e) => e.renderedText).join("\n");
+  const zone1Text = zone1InsideText;
   const zone2Text = zone2Entries.map((e) => e.renderedText).join("\n");
-  const promptText =
-    `<zone_1_stable_prefix>\n${zone1Text}\n</zone_1_stable_prefix>\n` +
-    `<zone_2_working_subgraph>${conflictBanner}\n${zone2Text}\n</zone_2_working_subgraph>`;
+  const assemblePrompt = (z2Body: string) => {
+    const revision = zone1OutsideText ? `\n${zone1OutsideText}` : "";
+    return (
+      `<zone_1_stable_prefix>\n${zone1Text}\n</zone_1_stable_prefix>${revision}\n` +
+      `<zone_2_working_subgraph>${conflictBanner}\n${z2Body}\n</zone_2_working_subgraph>`
+    );
+  };
+  const promptText = assemblePrompt(zone2Text);
 
   // Final tight budget trim if rare rounding pushed 1-2 tokens over maxTokens
   let finalPromptText = promptText;
@@ -2132,19 +2281,24 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
       zone2Entries.splice(victimIdx, 1);
     }
     const updatedZ2 = zone2Entries.map((e) => e.renderedText).join("\n");
-    finalPromptText =
-      `<zone_1_stable_prefix>\n${zone1Text}\n</zone_1_stable_prefix>\n` +
-      `<zone_2_working_subgraph>${conflictBanner}\n${updatedZ2}\n</zone_2_working_subgraph>`;
+    finalPromptText = assemblePrompt(updatedZ2);
     tokenIds = tokenizeToIds(finalPromptText);
   }
 
   // Construct OpenAI messages[] and @ppeng/agent-loop compatible messages
   const messages: ChatMessage[] = [];
-  if (zone1Entries.length > 0) {
+  if (zone1Text.length > 0) {
     messages.push({
       role: "system",
       name: "zone_1_stable_prefix",
       content: zone1Text,
+    });
+  }
+  if (zone1OutsideText.length > 0) {
+    messages.push({
+      role: "system",
+      name: "zone_1_revisions",
+      content: zone1OutsideText,
     });
   }
   if (conflictBanner) {

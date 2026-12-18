@@ -24,6 +24,7 @@ import {
   type ContextTier,
   type CreateGraphInput,
   type EdgeKind,
+  type ExpandedNode,
   type GraphEdge,
   type GraphNode,
   type GraphRecord,
@@ -126,6 +127,7 @@ interface RawNodeRow {
   superseded_by: string | null;
   embedding_json: string;
   metadata_json: string;
+  frozen_render: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -261,6 +263,7 @@ export class GraphStore {
         superseded_by TEXT,
         embedding_json TEXT NOT NULL DEFAULT '[]',
         metadata_json TEXT NOT NULL DEFAULT '{}',
+        frozen_render TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (graph_id, id)
@@ -289,6 +292,10 @@ export class GraphStore {
       CREATE INDEX IF NOT EXISTS idx_edges_graph_source ON edges(graph_id, source_id);
       CREATE INDEX IF NOT EXISTS idx_edges_graph_target ON edges(graph_id, target_id);
     `);
+    const nodeCols = this.db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
+    if (!nodeCols.some((col) => col.name === "frozen_render")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN frozen_render TEXT");
+    }
   }
 
   close(): void {
@@ -335,6 +342,7 @@ export class GraphStore {
       supersededBy: row.superseded_by,
       embedding: JSON.parse(row.embedding_json) as number[],
       metadata: JSON.parse(row.metadata_json) as Record<string, unknown>,
+      frozenRender: row.frozen_render ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -484,6 +492,32 @@ export class GraphStore {
          WHERE id = ?`,
       )
       .run(JSON.stringify(tokenIds), now, graphId);
+  }
+
+  /**
+   * Persist the first Zone 1 render. Never overwrites an existing freeze and
+   * never touches `last_compiled_tokens_json`.
+   */
+  freezeNodeRender(graphId: string, nodeId: string, rendered: string): void {
+    if (!rendered) return;
+    this.db
+      .prepare(
+        `UPDATE nodes SET frozen_render = ?
+         WHERE graph_id = ? AND id = ? AND frozen_render IS NULL`,
+      )
+      .run(rendered, graphId, nodeId);
+  }
+
+  /** Read-only node expand. Does not write tokens, status, or frozen bytes. */
+  expandNode(graphId: string, nodeId: string): ExpandedNode {
+    const node = this.getNode(graphId, nodeId);
+    return {
+      nodeId: node.id,
+      content: node.content,
+      version: node.version,
+      status: node.status,
+      resourceKey: node.resourceKey,
+    };
   }
 
   getNode(graphId: string, nodeId: string): GraphNode {
