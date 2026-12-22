@@ -91,7 +91,7 @@ See [`docs/RESEARCH.md`](./docs/RESEARCH.md) for theoretical proofs and [`docs/E
 Requires **Node.js >= 23.6** (tested on Node `v26.7.0`). No `npm install` required!
 
 ```bash
-# Run full 23-case test suite (SQLite DAG, Compiler, HTTP E2E, MCP stdio, Benchmark)
+# Run full test suite (SQLite DAG, Compiler, HTTP E2E, MCP stdio, Benchmark)
 npm test
 
 # Run strict TypeScript check
@@ -106,6 +106,28 @@ npm run demo
 # Start HTTP REST microservice on http://127.0.0.1:52341
 npm start
 ```
+
+---
+
+## v0.3: Multi-Agent Shared Hot Graph
+
+Several agents (or people) can read and write one graph. These fields are accepted by `GraphStore.addNode`, `POST /v1/graphs/:id/nodes` and `cg_add_node`; turn and artifact ingestion do not take them, so ingested nodes are public.
+
+| Feature | Behaviour |
+| :--- | :--- |
+| **Node ACL** (`aclScopes`) | Compile with `viewerScopes` drops hidden nodes *before* PPR, so they do not influence ranking, closure or output. Empty `aclScopes` is public, `"*"` sees all, and omitting `viewerScopes` disables filtering. |
+| **Optimistic CAS** (`expectedParentNodeId` / `expectedVersion`) | Checked against the active head of `resourceKey`. On mismatch, `onConflict: "fork_conflict"` (default) keeps both heads and links `conflicts_with`; `"reject"` fails with `CAS_CONFLICT` (HTTP `409`). Resolve with `resolveConflict`. |
+| **Authority guard** (`authority`) | `human_pinned` > `kb_verified` > `agent_proposal`. A lower-authority write never supersedes a higher one; it is linked with `conflicts_with`. |
+| **Bi-temporal** (`validFrom` / `validTo`) | Compile and timeline accept `asOfValidTime` (when it was true) and `asOfRecordedTime` (when the graph knew it). Windows are half-open. |
+| **Fork / merge** | A fork copies active `pinned_prefix` / `stable_frame` nodes, plus `scope` if given. Merge skips unchanged copies and adds the rest. |
+| **Knowledge bundle** | Exports active `decision` / `fact` / `artifact` / `constraint` nodes with author, authority, evidence and dependencies as JSON items and Markdown. Filter by `kinds`, `minAuthority`, `viewerScopes`. |
+
+Limits to know before relying on it:
+
+- `viewerScopes` is declared by the caller. It is a view filter, not authentication.
+- Node expansion (MCP and HTTP) and the HTTP graph snapshot / node list apply ACLs only when `viewerScopes` is passed. Mermaid export and `GET /v1/graphs/:id/edges` do **not** apply ACLs.
+- Merge detects conflicts only for forked nodes edited in place. A new child node with the same `resourceKey` supersedes the parent head, even if the parent changed after the fork (authority guard still applies).
+- Pass UTC timestamps (`...Z`) to the SDK and HTTP write and timeline APIs: the timeline compares them as strings. The MCP tools normalise them for you.
 
 ---
 
@@ -163,13 +185,20 @@ Default address: `http://127.0.0.1:52341` (override via `PORT`, `HOST`, `DATA_PA
 | `GET /health` | Health check (`{ ok: true, service: "context-graph", version: "0.1.0", graphsCount, ... }`) |
 | `POST /v1/graphs` | Create a new Context Graph (`{ id?, name, description?, defaultBudget? }`) |
 | `GET /v1/graphs` | List all persisted Context Graphs |
-| `GET /v1/graphs/:id` | Retrieve full graph metadata, stats, nodes, and edges |
+| `GET /v1/graphs/:id` | Retrieve full graph metadata, stats, nodes, and edges (`?viewerScopes=a,b` hides restricted nodes and their edges) |
 | `POST /v1/graphs/:id/nodes` | Add a node (auto-versions & links `supersedes` on matching `resourceKey`) |
 | `PATCH /v1/graphs/:id/nodes/:nodeId` | Update node status (`active` / `superseded` / `retracted`), tier, or salience |
 | `POST /v1/graphs/:id/edges` | Link nodes (`depends_on`, `supersedes`, `summarizes`, `elaborates`, `scoped_to`, `conflicts_with`); rejects cycles (`400`) |
 | `POST /v1/graphs/:id/ingest` | Atomic turn ingestion (`system`, `goal`, `constraints`, `decisions`, `artifacts`, `toolCalls`, `retractScopes`) |
 | `POST /v1/graphs/:id/compile` | Run Two-Zone Graph Splicer & return `messages`, `promptText`, `kvCache`, `diagnostics` |
 | `GET /v1/graphs/:id/mermaid` | Export Mermaid DAG (`?format=text` for `text/plain` or JSON) |
+| `GET /v1/graphs/:id/nodes` | List nodes (`?viewerScopes=a,b` hides restricted nodes) |
+| `GET /v1/graphs/:id/nodes/:nodeId` | Read original node content (`?viewerScopes=a,b` returns `404` for hidden nodes) |
+| `POST /v1/graphs/:id/conflicts/resolve` | `{ winnerNodeId, loserNodeId }` |
+| `POST /v1/graphs/:id/fork` | Fork a child graph (`{ id?, name?, description?, scope?, viewerScopes? }`) |
+| `POST /v1/graphs/:id/merge` | Merge another graph into this one (`{ sourceGraphId, viewerScopes? }`) |
+| `GET` / `POST /v1/graphs/:id/timeline` | `resourceKey`, `asOfValidTime`, `asOfRecordedTime`, `viewerScopes` (query or JSON body) |
+| `GET` / `POST /v1/graphs/:id/knowledge-bundle` | `viewerScopes`, `kinds`, `minAuthority` (query or JSON body) |
 | `POST /v1/benchmark` | Execute the 32-turn comparative benchmark online and return full JSON metrics |
 
 ---
@@ -197,8 +226,17 @@ Exposed MCP Tools:
 - `cg_add_node`
 - `cg_link_nodes`
 - `cg_ingest_turn`
-- `cg_compile_context`
+- `cg_ingest_artifacts`
+- `cg_compile_context` (v0.3: `viewerScopes`, `asOfValidTime`, `asOfRecordedTime`)
 - `cg_export_mermaid`
+- `cg_expand_node` (v0.3: `viewerScopes`)
+- `cg_resolve_conflict`
+- `cg_fork_graph`
+- `cg_merge_graph`
+- `cg_query_timeline`
+- `cg_export_knowledge_bundle`
+
+`tools/list` is paginated: the first page holds the eight tools up to `cg_expand_node` and returns `nextCursor`; the five v0.3 tools are on the second page. A client that ignores `nextCursor` will not discover them.
 
 ---
 
@@ -220,7 +258,7 @@ context-graph/
 │   ├── cli.ts                 # CLI entrypoint (serve | mcp | benchmark | demo)
 │   ├── index.ts               # Public package exports
 │   ├── node-builtins.d.ts     # Zero-dependency Node >= 23.6 / v26 ambient types for strict tsc
-│   └── context-graph.test.ts  # 23 end-to-end unit, protocol & benchmark assertion tests
+│   └── context-graph.test.ts  # end-to-end unit, protocol & benchmark assertion tests
 ├── LICENSE
 ├── README.md
 ├── package.json

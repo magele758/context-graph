@@ -6,15 +6,21 @@ import {
   validateToolEvents,
 } from "./artifact-engine.ts";
 import { compileContext, validateCompileOptions } from "./compiler.ts";
-import { GraphStore } from "./graph-store.ts";
+import { GraphStore, isNodeVisibleToScopes } from "./graph-store.ts";
 import {
+  ConflictError,
   ContextGraphError,
   EDGE_KINDS,
+  EVIDENCE_REF_KINDS,
+  NODE_AUTHORITIES,
   NODE_KINDS,
+  NotFoundError,
   type AddEdgeInput,
   type AddNodeInput,
   type CreateGraphInput,
+  type GraphNode,
   type IngestTurnInput,
+  type KnowledgeBundleOptions,
 } from "./types.ts";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05" as const;
@@ -41,6 +47,17 @@ export interface JsonRpcResponse {
     data?: unknown;
   };
 }
+
+/** tools/list page 1 is the pre-v0.3 surface; v0.3 tools follow `nextCursor`. */
+const CORE_TOOL_COUNT = 8;
+const V03_TOOLS_CURSOR = "v0.3";
+
+const VIEWER_SCOPES_SCHEMA = {
+  type: "array",
+  items: { type: "string" },
+  description:
+    "Only public nodes and nodes sharing one of these ACL scopes are visible ('*' sees all). Omit to disable filtering.",
+} as const;
 
 export const MCP_TOOLS = [
   {
@@ -82,6 +99,39 @@ export const MCP_TOOLS = [
         salience: { type: "number" },
         resourceKey: { type: "string", description: "e.g. file:src/auth.ts" },
         dependsOn: { type: "array", items: { type: "string" } },
+        authorId: { type: "string", description: "Agent or user producing this node." },
+        authority: {
+          type: "string",
+          enum: [...NODE_AUTHORITIES],
+          description: "A lower authority never supersedes a higher one; it is linked with conflicts_with.",
+        },
+        aclScopes: {
+          type: "array",
+          items: { type: "string" },
+          description: "ACL scopes allowed to view the node. Omit or empty for public.",
+        },
+        expectedParentNodeId: { type: "string", description: "CAS: expected active head for resourceKey." },
+        expectedVersion: { type: "integer", description: "CAS: expected active head version." },
+        onConflict: {
+          type: "string",
+          enum: ["fork_conflict", "reject"],
+          description: "On CAS mismatch: keep both heads (default) or fail with CAS_CONFLICT.",
+        },
+        validFrom: { type: "string", description: "ISO date, or datetime with timezone." },
+        validTo: { type: ["string", "null"], description: "Exclusive end of validity." },
+        evidenceRefs: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              kind: { type: "string", enum: [...EVIDENCE_REF_KINDS] },
+              ref: { type: "string" },
+              digest: { type: "string" },
+              label: { type: "string" },
+            },
+            required: ["kind", "ref"],
+          },
+        },
       },
       required: ["graphId", "kind", "content"],
     },
@@ -201,6 +251,9 @@ export const MCP_TOOLS = [
           type: "integer",
           description: "Maximum output character budget for compact_markdown format (default: 720, max: 4000).",
         },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
+        asOfValidTime: { type: "string", description: "Compile what was valid at this ISO time." },
+        asOfRecordedTime: { type: "string", description: "Compile what was recorded as of this ISO time." },
       },
       required: ["graphId"],
     },
@@ -229,11 +282,152 @@ export const MCP_TOOLS = [
       properties: {
         graphId: { type: "string" },
         nodeId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
       },
       required: ["graphId", "nodeId"],
     },
   },
+  {
+    name: "cg_resolve_conflict",
+    description:
+      "Resolve a conflict: the loser is superseded by the winner and their conflicts_with edges are removed.",
+    annotations: { readOnlyHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        graphId: { type: "string" },
+        winnerNodeId: { type: "string" },
+        loserNodeId: { type: "string" },
+      },
+      required: ["graphId", "winnerNodeId", "loserNodeId"],
+    },
+  },
+  {
+    name: "cg_fork_graph",
+    description:
+      "Fork a child graph from the active pinned_prefix/stable_frame nodes of a graph, plus active nodes in `scope`.",
+    annotations: { readOnlyHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        graphId: { type: "string", description: "Parent graph." },
+        childGraphId: { type: "string" },
+        name: { type: "string" },
+        description: { type: "string" },
+        scope: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
+      },
+      required: ["graphId"],
+    },
+  },
+  {
+    name: "cg_merge_graph",
+    description:
+      "Merge active nodes of a source graph into a graph. Unchanged forked nodes are skipped. New source nodes supersede the same resourceKey even if the target changed after the fork.",
+    annotations: { readOnlyHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        graphId: { type: "string", description: "Target graph." },
+        sourceGraphId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
+      },
+      required: ["graphId", "sourceGraphId"],
+    },
+  },
+  {
+    name: "cg_query_timeline",
+    description: "List node versions ordered by valid time, optionally as of a valid or recorded time.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        graphId: { type: "string" },
+        resourceKey: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
+        asOfValidTime: { type: "string" },
+        asOfRecordedTime: { type: "string" },
+      },
+      required: ["graphId"],
+    },
+  },
+  {
+    name: "cg_export_knowledge_bundle",
+    description:
+      "Export active knowledge (default kinds: decision, fact, artifact, constraint) with provenance as items and markdown.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        graphId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
+        kinds: { type: "array", items: { type: "string", enum: [...NODE_KINDS] } },
+        minAuthority: { type: "string", enum: [...NODE_AUTHORITIES] },
+      },
+      required: ["graphId"],
+    },
+  },
 ] as const;
+
+function invalid(message: string): ContextGraphError {
+  return new ContextGraphError(message, "VALIDATION_ERROR", 400);
+}
+
+function optionalString(field: string, value: unknown): string | undefined {
+  if (value !== undefined && typeof value !== "string") throw invalid(`'${field}' must be a string`);
+  return value;
+}
+
+/** GraphStore.queryTimeline compares timestamps as strings, so store and query in UTC. */
+function canonicalTimestamp(field: string, value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const { asOfValidTime } = validateCompileOptions({ asOfValidTime: value });
+    return new Date(asOfValidTime!.replace(" ", "T")).toISOString();
+  } catch {
+    throw invalid(`'${field}' must be an ISO date, or datetime with timezone`);
+  }
+}
+
+function viewerScopesArg(value: unknown): string[] | undefined {
+  return validateCompileOptions({ viewerScopes: value }).viewerScopes;
+}
+
+/**
+ * GraphStore silently drops malformed ACL / evidence values, which would publish a
+ * restricted node, so reject them here.
+ */
+function toAddNodeInput(args: Record<string, unknown>): AddNodeInput {
+  const { aclScopes, evidenceRefs, expectedVersion } = args;
+  const isText = (v: unknown) => typeof v === "string" && v.trim().length > 0;
+  if (aclScopes !== undefined && !(Array.isArray(aclScopes) && aclScopes.every(isText))) {
+    throw invalid("'aclScopes' must be an array of non-empty strings");
+  }
+  if (
+    evidenceRefs !== undefined &&
+    !(
+      Array.isArray(evidenceRefs) &&
+      evidenceRefs.every((e) => EVIDENCE_REF_KINDS.includes(e?.kind) && isText(e.ref))
+    )
+  ) {
+    throw invalid(`'evidenceRefs' items need a 'ref' and a 'kind' of: ${EVIDENCE_REF_KINDS.join(", ")}`);
+  }
+  if (expectedVersion !== undefined && !Number.isInteger(expectedVersion)) {
+    throw invalid("'expectedVersion' must be an integer");
+  }
+  optionalString("authorId", args.authorId ?? undefined);
+  optionalString("expectedParentNodeId", args.expectedParentNodeId);
+  return {
+    ...args,
+    validFrom: canonicalTimestamp("validFrom", args.validFrom),
+    validTo: args.validTo === null ? null : canonicalTimestamp("validTo", args.validTo),
+  } as unknown as AddNodeInput;
+}
+
+/** Embedding vectors are noise in an agent's context window. */
+function withoutEmbedding({ embedding: _embedding, ...node }: GraphNode) {
+  return node;
+}
 
 export class ContextGraphMcpSession {
   readonly store: GraphStore;
@@ -326,10 +520,17 @@ export class ContextGraphMcpSession {
 
       if (req.method === "tools/list") {
         if (isNotification) return null;
+        const cursor = req.params?.cursor;
+        if (cursor !== undefined && cursor !== V03_TOOLS_CURSOR) {
+          return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid cursor" } };
+        }
         return {
           jsonrpc: "2.0",
           id,
-          result: { tools: MCP_TOOLS },
+          result:
+            cursor === undefined
+              ? { tools: MCP_TOOLS.slice(0, CORE_TOOL_COUNT), nextCursor: V03_TOOLS_CURSOR }
+              : { tools: MCP_TOOLS.slice(CORE_TOOL_COUNT) },
         };
       }
 
@@ -360,11 +561,19 @@ export class ContextGraphMcpSession {
       if (req.method === "tools/call" && !isNotification) {
         const message = err instanceof Error ? err.message : String(err);
         const code = err instanceof ContextGraphError ? err.code : "TOOL_EXECUTION_ERROR";
+        const conflict =
+          err instanceof ConflictError
+            ? {
+                resourceKey: err.resourceKey,
+                actualHeadNodeId: err.actualHeadNodeId,
+                expectedParentNodeId: err.expectedParentNodeId,
+              }
+            : {};
         return {
           jsonrpc: "2.0",
           id,
           result: {
-            content: [{ type: "text", text: JSON.stringify({ ok: false, code, message }) }],
+            content: [{ type: "text", text: JSON.stringify({ ok: false, code, message, ...conflict }) }],
             isError: true,
           },
         };
@@ -387,7 +596,7 @@ export class ContextGraphMcpSession {
       case "cg_add_node": {
         const graphId = String(args.graphId ?? "");
         const { graphId: _ignored, ...rest } = args;
-        const node = this.store.addNode(graphId, rest as unknown as AddNodeInput);
+        const node = this.store.addNode(graphId, toAddNodeInput(rest));
         return { ok: true, node };
       }
       case "cg_link_nodes": {
@@ -488,7 +697,78 @@ export class ContextGraphMcpSession {
       case "cg_expand_node": {
         const graphId = String(args.graphId ?? "");
         const nodeId = String(args.nodeId ?? "");
+        const viewerScopes = viewerScopesArg(args.viewerScopes);
+        if (viewerScopes && !isNodeVisibleToScopes(this.store.getNode(graphId, nodeId), viewerScopes)) {
+          // Same answer as a missing node, so hidden IDs are not confirmed.
+          throw new NotFoundError(`Node '${nodeId}' not found in graph '${graphId}'`);
+        }
         return this.store.expandNode(graphId, nodeId);
+      }
+      case "cg_resolve_conflict": {
+        const res = this.store.resolveConflict(String(args.graphId ?? ""), {
+          winnerNodeId: String(args.winnerNodeId ?? ""),
+          loserNodeId: String(args.loserNodeId ?? ""),
+        });
+        return {
+          ok: true,
+          winner: withoutEmbedding(res.winner),
+          loser: withoutEmbedding(res.loser),
+          supersedesEdge: res.supersedesEdge,
+        };
+      }
+      case "cg_fork_graph": {
+        // Pick fields explicitly: ForkGraphInput.graphId means the *child* id.
+        const res = this.store.forkGraph(String(args.graphId ?? ""), {
+          id: optionalString("childGraphId", args.childGraphId),
+          name: optionalString("name", args.name),
+          description: optionalString("description", args.description),
+          scope: optionalString("scope", args.scope),
+          viewerScopes: viewerScopesArg(args.viewerScopes),
+        });
+        return { ok: true, graph: res.graph, nodeIdMap: res.nodeIdMap, copiedNodeIds: res.copiedNodeIds };
+      }
+      case "cg_merge_graph": {
+        const res = this.store.mergeGraph(String(args.graphId ?? ""), {
+          sourceGraphId: String(args.sourceGraphId ?? ""),
+          viewerScopes: viewerScopesArg(args.viewerScopes),
+        });
+        return {
+          ok: true,
+          graphId: res.graphId,
+          addedNodes: res.addedNodes.map(withoutEmbedding),
+          skippedNodeIds: res.skippedNodeIds,
+          conflicts: res.conflicts,
+          addedEdges: res.addedEdges,
+        };
+      }
+      case "cg_query_timeline": {
+        const graphId = String(args.graphId ?? "");
+        const entries = this.store.queryTimeline(graphId, {
+          resourceKey: optionalString("resourceKey", args.resourceKey),
+          viewerScopes: viewerScopesArg(args.viewerScopes),
+          asOfValidTime: canonicalTimestamp("asOfValidTime", args.asOfValidTime),
+          asOfRecordedTime: canonicalTimestamp("asOfRecordedTime", args.asOfRecordedTime),
+        });
+        return { ok: true, graphId, entries: entries.map(withoutEmbedding) };
+      }
+      case "cg_export_knowledge_bundle": {
+        const { kinds, minAuthority } = args;
+        if (kinds !== undefined && !(Array.isArray(kinds) && kinds.every((k) => NODE_KINDS.includes(k)))) {
+          throw invalid(`'kinds' must be an array of: ${NODE_KINDS.join(", ")}`);
+        }
+        if (minAuthority !== undefined && !(NODE_AUTHORITIES as readonly unknown[]).includes(minAuthority)) {
+          throw invalid(`'minAuthority' must be one of: ${NODE_AUTHORITIES.join(", ")}`);
+        }
+        // `summary` duplicates `markdown`; drop it to save tokens.
+        const { summary: _summary, ...bundle } = this.store.exportKnowledgeBundle(
+          String(args.graphId ?? ""),
+          {
+            viewerScopes: viewerScopesArg(args.viewerScopes),
+            kinds: kinds as KnowledgeBundleOptions["kinds"],
+            minAuthority: minAuthority as KnowledgeBundleOptions["minAuthority"],
+          },
+        );
+        return { ok: true, ...bundle };
       }
       default:
         throw new ContextGraphError(`Unknown MCP tool '${name}'`, "UNKNOWN_TOOL", 400);
