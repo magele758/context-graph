@@ -13,6 +13,7 @@ import {
 import {
   CONTEXT_TIERS,
   ContextGraphError,
+  ConflictError,
   CycleDetectedError,
   EDGE_KINDS,
   MESSAGE_ROLES,
@@ -30,6 +31,17 @@ import {
   type GraphRecord,
   type GraphSnapshot,
   type GraphStats,
+  type ResolveConflictInput,
+  type ResolveConflictResult,
+  type TimelineQueryOptions,
+  type TimelineEntry,
+  type ForkGraphInput,
+  type ForkGraphResult,
+  type MergeGraphInput,
+  type MergeGraphResult,
+  type KnowledgeBundleOptions,
+  type KnowledgeBundle,
+  type KnowledgeBundleItem,
   type IngestTurnInput,
   type IngestTurnResult,
   type MessageRole,
@@ -130,6 +142,14 @@ interface RawNodeRow {
   frozen_render: string | null;
   created_at: string;
   updated_at: string;
+  author_id?: string | null;
+  authority?: string | null;
+  acl_scopes_json?: string | null;
+  valid_from?: string | null;
+  valid_to?: string | null;
+  recorded_at?: string | null;
+  invalidated_at?: string | null;
+  evidence_refs_json?: string | null;
 }
 
 interface RawEdgeRow {
@@ -149,6 +169,29 @@ const TIER_PRIORITY: Record<ContextTier, number> = {
   working_subgraph: 1,
   ephemeral_leaf: 0,
 };
+
+const AUTHORITY_RANK: Record<string, number> = {
+  agent_proposal: 1,
+  kb_verified: 2,
+  human_pinned: 3,
+};
+
+function defaultAuthorityForKind(kind: NodeKind): "human_pinned" | "kb_verified" | "agent_proposal" {
+  return kind === "system" || kind === "goal" || kind === "constraint"
+    ? "human_pinned"
+    : "agent_proposal";
+}
+
+/** Returns whether a node may be observed by the requested viewer scopes. */
+export function isNodeVisibleToScopes(
+  node: Pick<GraphNode, "aclScopes">,
+  viewerScopes?: readonly string[],
+): boolean {
+  if (viewerScopes === undefined) return true;
+  if (node.aclScopes.length === 0 || viewerScopes.includes("*")) return true;
+  const allowed = new Set(viewerScopes);
+  return node.aclScopes.some((scope) => allowed.has(scope));
+}
 
 const NON_CORRECTABLE_RESOURCE_PREFIX_RE = /^(?:file:|file_err:|cmd:|search:|system:)/;
 
@@ -293,9 +336,22 @@ export class GraphStore {
       CREATE INDEX IF NOT EXISTS idx_edges_graph_target ON edges(graph_id, target_id);
     `);
     const nodeCols = this.db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
-    if (!nodeCols.some((col) => col.name === "frozen_render")) {
-      this.db.exec("ALTER TABLE nodes ADD COLUMN frozen_render TEXT");
-    }
+    const addColumn = (name: string, definition: string): void => {
+      if (!nodeCols.some((col) => col.name === name)) {
+        this.db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${definition}`);
+        nodeCols.push({ name });
+      }
+    };
+    addColumn("frozen_render", "TEXT");
+    addColumn("author_id", "TEXT");
+    addColumn("authority", "TEXT NOT NULL DEFAULT 'agent_proposal'");
+    addColumn("acl_scopes_json", "TEXT NOT NULL DEFAULT '[]'");
+    addColumn("valid_from", "TEXT");
+    addColumn("valid_to", "TEXT");
+    addColumn("recorded_at", "TEXT");
+    addColumn("invalidated_at", "TEXT");
+    addColumn("evidence_refs_json", "TEXT NOT NULL DEFAULT '[]'");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_nodes_graph_resource_version ON nodes(graph_id, resource_key, version)");
   }
 
   close(): void {
@@ -343,9 +399,30 @@ export class GraphStore {
       embedding: JSON.parse(row.embedding_json) as number[],
       metadata: JSON.parse(row.metadata_json) as Record<string, unknown>,
       frozenRender: row.frozen_render ?? null,
+      authorId: row.author_id ?? null,
+      authority:
+        row.authority && AUTHORITY_RANK[row.authority] !== undefined
+          ? (row.authority as GraphNode["authority"])
+          : defaultAuthorityForKind(row.kind),
+      aclScopes: this.parseJsonArray(row.acl_scopes_json) as string[],
+      validFrom: row.valid_from ?? row.created_at,
+      validTo: row.valid_to ?? null,
+      recordedAt: row.recorded_at ?? row.created_at,
+      invalidatedAt: row.invalidated_at ?? null,
+      evidenceRefs: this.parseJsonArray(row.evidence_refs_json) as GraphNode["evidenceRefs"],
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
+  }
+
+  private parseJsonArray(value: string | null | undefined): unknown[] {
+    if (!value) return [];
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
   }
 
   private hydrateEdge(row: RawEdgeRow): GraphEdge {
@@ -747,7 +824,7 @@ export class GraphStore {
   private addNodeInternal(
     graphId: string,
     input: AddNodeInput,
-    internalOpts?: { skipAutoCorrection?: boolean; explicitSupersedeIds?: string[] },
+    internalOpts?: { skipAutoCorrection?: boolean; explicitSupersedeIds?: string[]; skipResourceSupersession?: boolean },
   ): { node: GraphNode; autoEdges: GraphEdge[]; supersededIds: string[] } {
     if (!NODE_KINDS.includes(input.kind)) {
       throw new ContextGraphError(`Invalid node kind '${String(input.kind)}'`, "VALIDATION_ERROR", 400);
@@ -768,6 +845,13 @@ export class GraphStore {
     if (!NODE_STATUSES.includes(status)) {
       throw new ContextGraphError(`Invalid status '${String(status)}'`, "VALIDATION_ERROR", 400);
     }
+    const authority = input.authority ?? (input.authorId ? "agent_proposal" : defaultAuthorityForKind(kind));
+    if (AUTHORITY_RANK[authority] === undefined) {
+      throw new ContextGraphError(`Invalid authority '${String(authority)}'`, "VALIDATION_ERROR", 400);
+    }
+    if (input.onConflict !== undefined && input.onConflict !== "fork_conflict" && input.onConflict !== "reject") {
+      throw new ContextGraphError(`Invalid onConflict '${String(input.onConflict)}'`, "VALIDATION_ERROR", 400);
+    }
 
     const seqRow = this.db
       .prepare("SELECT COALESCE(MAX(seq), 0) as max_seq, COALESCE(MAX(turn), 1) as max_turn FROM nodes WHERE graph_id = ?")
@@ -786,6 +870,9 @@ export class GraphStore {
     let resourceKey = input.resourceKey?.trim() ? input.resourceKey.trim() : null;
     let version = 1;
     let priorActiveForResource: RawNodeRow[] = [];
+    let activeHead: RawNodeRow | undefined;
+    let casConflict = false;
+    let authorityGuardNodes: RawNodeRow[] = [];
 
     if (resourceKey) {
       const maxVerRow = this.db
@@ -796,6 +883,19 @@ export class GraphStore {
         priorActiveForResource = this.db
           .prepare("SELECT * FROM nodes WHERE graph_id = ? AND resource_key = ? AND status = 'active' ORDER BY seq ASC")
           .all(graphId, resourceKey) as unknown as RawNodeRow[];
+        activeHead = priorActiveForResource[priorActiveForResource.length - 1];
+        if (activeHead && (input.expectedParentNodeId !== undefined || input.expectedVersion !== undefined)) {
+          casConflict =
+            (input.expectedParentNodeId !== undefined && activeHead.id !== input.expectedParentNodeId) ||
+            (input.expectedVersion !== undefined && activeHead.version !== input.expectedVersion);
+          if (casConflict && input.onConflict === "reject") {
+            throw new ConflictError(resourceKey, activeHead.id, input.expectedParentNodeId);
+          }
+        }
+        const incomingRank = AUTHORITY_RANK[authority] ?? 1;
+        authorityGuardNodes = priorActiveForResource.filter(
+          (row) => (AUTHORITY_RANK[row.authority ?? "agent_proposal"] ?? 1) > incomingRank,
+        );
       }
     }
 
@@ -914,6 +1014,15 @@ export class GraphStore {
     const stubTokens = Math.max(1, countTokens(stub));
     const embedding = embedText(`${summary}\n${content}`, resourceKey);
     const now = new Date().toISOString();
+    const validFrom = input.validFrom ?? now;
+    const validTo = input.validTo ?? null;
+    const authorId = input.authorId?.trim() || null;
+    const aclScopes = Array.isArray(input.aclScopes)
+      ? input.aclScopes
+          .filter((scope): scope is string => typeof scope === "string" && scope.trim().length > 0)
+          .map((scope) => scope.trim())
+      : [];
+    const evidenceRefs = Array.isArray(input.evidenceRefs) ? input.evidenceRefs : [];
 
     this.db
       .prepare(
@@ -921,8 +1030,10 @@ export class GraphStore {
           id, graph_id, seq, turn, kind, role, scope, tier,
           content, summary, stub, tokens, summary_tokens, stub_tokens,
           salience, status, resource_key, version, superseded_by,
-          embedding_json, metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+          embedding_json, metadata_json, author_id, authority, acl_scopes_json,
+          valid_from, valid_to, recorded_at, invalidated_at, evidence_refs_json,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -945,6 +1056,14 @@ export class GraphStore {
         version,
         JSON.stringify(embedding),
         JSON.stringify(metadata),
+        authorId,
+        authority,
+        JSON.stringify(aclScopes),
+        validFrom,
+        validTo,
+        now,
+        status === "retracted" ? now : null,
+        JSON.stringify(evidenceRefs),
         now,
         now,
       );
@@ -953,7 +1072,8 @@ export class GraphStore {
     const supersededIds: string[] = [];
     const supersededIdSet = new Set<string>();
 
-    for (const prev of priorActiveForResource) {
+    const preserveActiveHeads = casConflict || authorityGuardNodes.length > 0 || internalOpts?.skipResourceSupersession === true;
+    for (const prev of preserveActiveHeads ? [] : priorActiveForResource) {
       const edge = this.addEdgeInternal(graphId, {
         sourceId: id,
         targetId: prev.id,
@@ -965,6 +1085,37 @@ export class GraphStore {
         supersededIdSet.add(prev.id);
         supersededIds.push(prev.id);
       }
+    }
+
+    if (casConflict && activeHead) {
+      autoEdges.push(
+        this.addEdgeInternal(graphId, {
+          sourceId: id,
+          targetId: activeHead.id,
+          kind: "conflicts_with",
+          metadata: {
+            reason: "cas_conflict",
+            expectedParentNodeId: input.expectedParentNodeId,
+            expectedVersion: input.expectedVersion,
+            actualHeadNodeId: activeHead.id,
+            actualHeadVersion: activeHead.version,
+          },
+        }),
+      );
+    }
+    for (const existing of authorityGuardNodes) {
+      autoEdges.push(
+        this.addEdgeInternal(graphId, {
+          sourceId: id,
+          targetId: existing.id,
+          kind: "conflicts_with",
+          metadata: {
+            reason: "authority_guard",
+            existingAuthority: existing.authority ?? "agent_proposal",
+            incomingAuthority: authority,
+          },
+        }),
+      );
     }
 
     for (const target of correctionSupersedeTargets) {
@@ -1054,7 +1205,10 @@ export class GraphStore {
          SET content = ?, summary = ?, stub = ?,
              tokens = ?, summary_tokens = ?, stub_tokens = ?,
              tier = ?, scope = ?, salience = ?, status = ?,
-             embedding_json = ?, metadata_json = ?, updated_at = ?
+             embedding_json = ?, metadata_json = ?,
+             valid_to = CASE WHEN ? = 'retracted' THEN COALESCE(valid_to, ?) ELSE valid_to END,
+             invalidated_at = CASE WHEN ? = 'retracted' THEN COALESCE(invalidated_at, ?) ELSE invalidated_at END,
+             updated_at = ?
          WHERE graph_id = ? AND id = ?`,
       )
       .run(
@@ -1070,6 +1224,10 @@ export class GraphStore {
         status,
         JSON.stringify(embedding),
         JSON.stringify(metadata),
+        status,
+        now,
+        status,
+        now,
         now,
         graphId,
         nodeId,
@@ -1120,8 +1278,8 @@ export class GraphStore {
     }
 
     const srcRow = this.db
-      .prepare("SELECT id, version FROM nodes WHERE graph_id = ? AND id = ?")
-      .get(graphId, input.sourceId) as { id: string; version: number } | undefined;
+      .prepare("SELECT id, version, valid_from FROM nodes WHERE graph_id = ? AND id = ?")
+      .get(graphId, input.sourceId) as { id: string; version: number; valid_from?: string | null } | undefined;
     if (!srcRow) {
       throw new NotFoundError(`Source node '${input.sourceId}' not found in graph '${graphId}'`);
     }
@@ -1186,9 +1344,9 @@ export class GraphStore {
       const nextVersion = Math.max(srcRow.version, tgtRow.version + 1);
       this.db
         .prepare(
-          "UPDATE nodes SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE graph_id = ? AND id = ?",
+          "UPDATE nodes SET status = 'superseded', superseded_by = ?, valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?), updated_at = ? WHERE graph_id = ? AND id = ?",
         )
-        .run(input.sourceId, now, graphId, input.targetId);
+        .run(input.sourceId, srcRow.valid_from ?? now, now, now, graphId, input.targetId);
       if (nextVersion > srcRow.version) {
         this.db
           .prepare("UPDATE nodes SET version = ?, updated_at = ? WHERE graph_id = ? AND id = ?")
@@ -1733,9 +1891,9 @@ export class GraphStore {
       for (const retractId of input.retractNodeIds ?? []) {
         const res = this.db
           .prepare(
-            "UPDATE nodes SET status = 'retracted', updated_at = ? WHERE graph_id = ? AND id = ? AND status != 'retracted'",
+            "UPDATE nodes SET status = 'retracted', valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?), updated_at = ? WHERE graph_id = ? AND id = ? AND status != 'retracted'",
           )
-          .run(now, graphId, retractId);
+          .run(now, now, now, graphId, retractId);
         if (Number(res.changes) > 0) {
           retractedIds.push(retractId);
         }
@@ -1749,8 +1907,8 @@ export class GraphStore {
           .all(graphId, retractScope) as Array<{ id: string }>;
         for (const r of rows) {
           this.db
-            .prepare("UPDATE nodes SET status = 'retracted', updated_at = ? WHERE graph_id = ? AND id = ?")
-            .run(now, graphId, r.id);
+            .prepare("UPDATE nodes SET status = 'retracted', valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?), updated_at = ? WHERE graph_id = ? AND id = ?")
+            .run(now, now, now, graphId, r.id);
           retractedIds.push(r.id);
         }
       }
@@ -1764,6 +1922,232 @@ export class GraphStore {
         retractedNodeIds: retractedIds,
       };
     });
+  }
+
+  resolveConflict(graphId: string, input: ResolveConflictInput): ResolveConflictResult {
+    this.ensureGraphExists(graphId);
+    return this.runInTransaction(() => {
+      const winner = this.getNode(graphId, input.winnerNodeId);
+      const loser = this.getNode(graphId, input.loserNodeId);
+      if (winner.id === loser.id) {
+        throw new ContextGraphError("Conflict winner and loser must differ", "VALIDATION_ERROR", 400);
+      }
+      const now = new Date().toISOString();
+      this.db.prepare(
+        `UPDATE nodes SET status = 'superseded', superseded_by = ?, valid_to = ?,
+         invalidated_at = ?, updated_at = ? WHERE graph_id = ? AND id = ?`,
+      ).run(winner.id, now, now, now, graphId, loser.id);
+      const edge = this.addEdgeInternal(graphId, {
+        sourceId: winner.id,
+        targetId: loser.id,
+        kind: "supersedes",
+        metadata: { reason: "conflict_resolution", resolvedAt: now },
+      });
+      this.db.prepare(
+        `DELETE FROM edges WHERE graph_id = ? AND kind = 'conflicts_with'
+         AND ((source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?))`,
+      ).run(graphId, winner.id, loser.id, loser.id, winner.id);
+      return { winner: this.getNode(graphId, winner.id), loser: this.getNode(graphId, loser.id), supersedesEdge: edge };
+    });
+  }
+
+  queryTimeline(graphId: string, opts: TimelineQueryOptions = {}): TimelineEntry[] {
+    const nodes = this.listNodes(graphId).filter((node) => {
+      if (opts.resourceKey !== undefined && node.resourceKey !== opts.resourceKey) return false;
+      if (!isNodeVisibleToScopes(node, opts.viewerScopes)) return false;
+      if (opts.asOfValidTime !== undefined &&
+          !(node.validFrom <= opts.asOfValidTime && (node.validTo === null || node.validTo > opts.asOfValidTime))) return false;
+      if (opts.asOfRecordedTime !== undefined &&
+          !(node.recordedAt <= opts.asOfRecordedTime && (node.invalidatedAt === null || node.invalidatedAt > opts.asOfRecordedTime))) return false;
+      return true;
+    });
+    return nodes.sort((a, b) => a.validFrom.localeCompare(b.validFrom) || a.recordedAt.localeCompare(b.recordedAt) || a.seq - b.seq);
+  }
+
+  forkGraph(parentGraphId: string, input: ForkGraphInput = {}): ForkGraphResult {
+    const parent = this.getGraph(parentGraphId);
+    return this.runInTransaction(() => {
+      const child = this.createGraph({
+        id: input.id ?? input.graphId ?? input.childGraphId,
+        name: input.name ?? `${parent.name} fork`,
+        description: input.description ?? parent.description,
+        defaultBudget: parent.defaultBudget,
+        metadata: { forkedFromGraphId: parentGraphId },
+      });
+      const sourceNodes = this.listNodes(parentGraphId).filter((node) =>
+        node.status === "active" && isNodeVisibleToScopes(node, input.viewerScopes) &&
+        ((node.tier === "pinned_prefix" || node.tier === "stable_frame") ||
+          (input.scope !== undefined && node.scope === input.scope)),
+      );
+      const nodeIdMap: Record<string, string> = {};
+      for (const source of sourceNodes) {
+        const metadata = {
+          ...source.metadata,
+          originNodeId: source.id,
+          originVersion: source.version,
+          originContent: source.content,
+          forkedFromGraphId: parentGraphId,
+        };
+        const copied = this.addNodeInternal(child.id, {
+          id: source.id,
+          turn: source.turn,
+          kind: source.kind,
+          role: source.role,
+          scope: source.scope,
+          tier: source.tier,
+          content: source.content,
+          summary: source.summary,
+          stub: source.stub,
+          salience: source.salience,
+          status: source.status,
+          resourceKey: source.resourceKey,
+          authorId: source.authorId,
+          authority: source.authority,
+          aclScopes: source.aclScopes,
+          validFrom: source.validFrom,
+          validTo: source.validTo,
+          evidenceRefs: source.evidenceRefs,
+          metadata,
+        }, { skipAutoCorrection: true });
+        nodeIdMap[source.id] = copied.node.id;
+      }
+      for (const edge of this.listEdges(parentGraphId)) {
+        const sourceId = nodeIdMap[edge.sourceId];
+        const targetId = nodeIdMap[edge.targetId];
+        if (!sourceId || !targetId) continue;
+        this.addEdgeInternal(child.id, {
+          sourceId, targetId, kind: edge.kind, weight: edge.weight, metadata: edge.metadata,
+        });
+      }
+      const graph = this.getGraph(child.id);
+      return {
+        graph,
+        graphId: graph.id,
+        childGraph: graph,
+        childGraphId: graph.id,
+        nodeIdMap,
+        copiedNodeIds: Object.values(nodeIdMap),
+      };
+    });
+  }
+
+  mergeGraph(targetGraphId: string, input: MergeGraphInput): MergeGraphResult {
+    this.ensureGraphExists(targetGraphId);
+    this.ensureGraphExists(input.sourceGraphId);
+    return this.runInTransaction(() => {
+      const sourceNodes = this.listNodes(input.sourceGraphId).filter(
+        (node) => node.status === "active" && isNodeVisibleToScopes(node, input.viewerScopes),
+      );
+      const targetNodes = this.listNodes(targetGraphId);
+      const targetById = new Map(targetNodes.map((node) => [node.id, node]));
+      const addedNodes: GraphNode[] = [];
+      const skippedNodeIds: string[] = [];
+      const conflicts: GraphEdge[] = [];
+      const addedEdges: GraphEdge[] = [];
+      const idMap = new Map<string, string>();
+      for (const source of sourceNodes) {
+        const originId = typeof source.metadata.originNodeId === "string" ? source.metadata.originNodeId : null;
+        const origin = originId ? targetById.get(originId) : undefined;
+        const originContent = typeof source.metadata.originContent === "string"
+          ? source.metadata.originContent
+          : origin?.content;
+        const childUnchanged = Boolean(
+          originId &&
+          typeof source.metadata.originVersion === "number" &&
+          source.version === source.metadata.originVersion &&
+          originContent === source.content,
+        );
+        if (childUnchanged && origin) {
+          skippedNodeIds.push(source.id);
+          idMap.set(source.id, origin.id);
+          continue;
+        }
+        const newId = targetById.has(source.id) || originId === source.id
+          ? `merge_${source.id}_${randomUUID().slice(0, 8)}`
+          : source.id;
+        const addInput: AddNodeInput = {
+          id: newId,
+          turn: source.turn,
+          kind: source.kind,
+          role: source.role,
+          scope: source.scope,
+          tier: source.tier,
+          content: source.content,
+          summary: source.summary,
+          stub: source.stub,
+          salience: source.salience,
+          resourceKey: source.resourceKey,
+          authorId: source.authorId,
+          authority: source.authority,
+          aclScopes: source.aclScopes,
+          validFrom: source.validFrom,
+          validTo: source.validTo,
+          evidenceRefs: source.evidenceRefs,
+          expectedParentNodeId: originId ?? undefined,
+          expectedVersion: typeof source.metadata.originVersion === "number" ? source.metadata.originVersion : undefined,
+          onConflict: "fork_conflict",
+          metadata: { ...source.metadata, mergedFromGraphId: input.sourceGraphId, originNodeId: originId ?? source.id },
+        };
+        const result = this.addNodeInternal(targetGraphId, addInput);
+        addedNodes.push(result.node);
+        idMap.set(source.id, result.node.id);
+        addedEdges.push(...result.autoEdges);
+        conflicts.push(...result.autoEdges.filter((edge) => edge.kind === "conflicts_with"));
+      }
+      for (const edge of this.listEdges(input.sourceGraphId)) {
+        if (edge.kind === "supersedes" || edge.kind === "conflicts_with") continue;
+        const sourceId = idMap.get(edge.sourceId);
+        const targetId = idMap.get(edge.targetId);
+        if (!sourceId || !targetId || sourceId === targetId) continue;
+        addedEdges.push(this.addEdgeInternal(targetGraphId, {
+          sourceId, targetId, kind: edge.kind, weight: edge.weight, metadata: edge.metadata,
+        }));
+      }
+      return {
+        graphId: targetGraphId,
+        addedNodes,
+        skippedNodeIds,
+        conflicts,
+        addedEdges,
+        mergedNodeIds: addedNodes.map((node) => node.id),
+        conflictEdges: conflicts,
+      };
+    });
+  }
+
+  exportKnowledgeBundle(graphId: string, opts: KnowledgeBundleOptions = {}): KnowledgeBundle {
+    const allowedKinds = new Set(opts.kinds ?? ["decision", "fact", "artifact", "constraint"]);
+    const minRank = AUTHORITY_RANK[opts.minAuthority ?? "agent_proposal"] ?? 1;
+    const nodes = this.listNodes(graphId).filter((node) =>
+      node.status === "active" && allowedKinds.has(node.kind) &&
+      (AUTHORITY_RANK[node.authority] ?? 1) >= minRank && isNodeVisibleToScopes(node, opts.viewerScopes),
+    );
+    const nodeSet = new Set(nodes.map((node) => node.id));
+    const dependsOn = new Map<string, string[]>();
+    for (const edge of this.listEdges(graphId, { kind: "depends_on" })) {
+      if (!nodeSet.has(edge.sourceId)) continue;
+      const list = dependsOn.get(edge.sourceId) ?? [];
+      if (nodeSet.has(edge.targetId)) list.push(edge.targetId);
+      dependsOn.set(edge.sourceId, list);
+    }
+    const items: KnowledgeBundleItem[] = nodes.sort((a, b) => a.seq - b.seq).map((node) => ({
+      nodeId: node.id,
+      id: node.id,
+      content: node.content,
+      summary: node.summary,
+      kind: node.kind,
+      authorId: node.authorId,
+      authority: node.authority,
+      evidenceRefs: node.evidenceRefs,
+      dependsOn: (dependsOn.get(node.id) ?? []).sort(),
+      validFrom: node.validFrom,
+    }));
+    const markdown = items.map((item) => {
+      const evidence = item.evidenceRefs.map((ref) => `${ref.kind}:${ref.ref}`).sort().join(", ");
+      const lineage = item.dependsOn.length > 0 ? `\n- Depends on: ${item.dependsOn.join(", ")}` : "";
+      return `## ${item.kind} ${item.nodeId}\n\n${item.content}\n\n- Authority: ${item.authority}\n- Valid from: ${item.validFrom}${lineage}${evidence ? `\n- Evidence: ${evidence}` : ""}`;
+    }).join("\n\n");
+    return { graphId, generatedAt: new Date().toISOString(), items, markdown, summary: markdown };
   }
 
   getStats(graphId: string): GraphStats {
