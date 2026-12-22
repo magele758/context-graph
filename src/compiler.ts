@@ -10,7 +10,7 @@ import {
   stripRegexLinear,
   truncateAtWordBoundary,
 } from "./excerpt.ts";
-import type { GraphStore } from "./graph-store.ts";
+import { isNodeVisibleToScopes, type GraphStore } from "./graph-store.ts";
 import {
   ContextGraphError,
   type AgentLoopCompatibleMessage,
@@ -64,6 +64,86 @@ const EDGE_REVERSE_WEIGHT: Record<string, number> = {
   scoped_to: 0.35,
   conflicts_with: 0.65,
 };
+
+const ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-](\d{2}):(\d{2})))?$/;
+const NAIVE_ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
+
+function isValidIsoTimestamp(value: string): boolean {
+  const match = ISO_TIMESTAMP_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const cal = new Date(0);
+  cal.setUTCFullYear(year, month - 1, day);
+  cal.setUTCHours(0, 0, 0, 0);
+  if (
+    cal.getUTCFullYear() !== year ||
+    cal.getUTCMonth() !== month - 1 ||
+    cal.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] !== undefined ? Number(match[6]) : 0;
+    if (hour > 23 || minute > 59 || second > 59) return false;
+    if (match[9] !== undefined) {
+      const tzHour = Number(match[9]);
+      const tzMinute = Number(match[10]);
+      if (tzHour > 23 || tzMinute > 59) return false;
+    }
+  }
+  return Number.isFinite(parseTimestampMs(value));
+}
+
+function parseTimestampMs(value: string): number {
+  const trimmed = value.trim();
+  const normalized = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
+  if (NAIVE_ISO_DATETIME_RE.test(normalized)) {
+    return Date.parse(`${normalized}Z`);
+  }
+  return Date.parse(normalized);
+}
+
+function compareTimestamps(a: string, b: string): number {
+  const msA = parseTimestampMs(a);
+  const msB = parseTimestampMs(b);
+  if (Number.isFinite(msA) && Number.isFinite(msB)) {
+    return msA - msB;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Evaluates bi-temporal half-open window membership for a node:
+ *   valid time:    [validFrom, validTo)
+ *   recorded time: [recordedAt, invalidatedAt)
+ */
+export function isNodeInTemporalWindow(
+  node: Pick<GraphNode, "validFrom" | "validTo" | "recordedAt" | "invalidatedAt">,
+  asOfValidTime?: string,
+  asOfRecordedTime?: string,
+): boolean {
+  if (asOfValidTime !== undefined) {
+    const startsBy = compareTimestamps(node.validFrom, asOfValidTime) <= 0;
+    const endsAfter =
+      node.validTo === null || compareTimestamps(node.validTo, asOfValidTime) > 0;
+    if (!startsBy || !endsAfter) return false;
+  }
+  if (asOfRecordedTime !== undefined) {
+    const recordedBy = compareTimestamps(node.recordedAt, asOfRecordedTime) <= 0;
+    const invalidatedAfter =
+      node.invalidatedAt === null ||
+      compareTimestamps(node.invalidatedAt, asOfRecordedTime) > 0;
+    if (!recordedBy || !invalidatedAfter) return false;
+  }
+  return true;
+}
 
 function isZone1Tier(tier: GraphNode["tier"]): boolean {
   return tier === "pinned_prefix" || tier === "stable_frame";
@@ -123,15 +203,20 @@ interface PlannedZone1Block {
   emitEntry: boolean;
 }
 
+function frozenRevisionTargetFromRender(text: string): string | null {
+  const match = /^<revision of="([^"]+)"/.exec(text);
+  return match?.[1] ?? null;
+}
+
 function frozenRevisionTargetId(
   node: GraphNode,
   edges: readonly GraphEdge[],
-  byId: ReadonlyMap<string, GraphNode>,
+  frozenById: ReadonlyMap<string, GraphNode>,
 ): string | null {
   let best: GraphNode | null = null;
   for (const edge of edges) {
     if (edge.kind !== "supersedes" || edge.sourceId !== node.id) continue;
-    const target = byId.get(edge.targetId);
+    const target = frozenById.get(edge.targetId);
     if (!target?.frozenRender || !isZone1Tier(target.tier)) continue;
     if (!best || target.seq < best.seq) best = target;
   }
@@ -148,8 +233,10 @@ function planZone1Blocks(args: {
   nodes: readonly GraphNode[];
   edges: readonly GraphEdge[];
   zone1Candidates: readonly GraphNode[];
+  activeNodeIds: ReadonlySet<string>;
   zone1Cap: number;
   maxTokens: number;
+  useFrozenPrefix: boolean;
   render: (node: GraphNode, lod: LodLevel) => { text: string; tokens: number };
 }): {
   blocks: PlannedZone1Block[];
@@ -157,15 +244,35 @@ function planZone1Blocks(args: {
   demotedTaskFrames: GraphNode[];
   freezeWrites: Array<{ id: string; text: string }>;
 } {
-  const byId = new Map(args.nodes.map((n) => [n.id, n]));
-  const frozenSpine = args.nodes
-    .filter(
-      (n) => isZone1Tier(n.tier) && typeof n.frozenRender === "string" && n.frozenRender.length > 0,
-    )
-    .sort((a, b) => a.seq - b.seq);
-  const frozenIds = new Set(frozenSpine.map((n) => n.id));
+  const frozenById = new Map<string, GraphNode>();
+  let frozenSpine: GraphNode[] = [];
+  if (args.useFrozenPrefix) {
+    const frozenCandidates = args.nodes
+      .filter(
+        (n) =>
+          isZone1Tier(n.tier) &&
+          typeof n.frozenRender === "string" &&
+          n.frozenRender.length > 0,
+      )
+      .sort((a, b) => a.seq - b.seq);
+    const pending = new Set(frozenCandidates);
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const n of frozenCandidates) {
+        if (!pending.has(n)) continue;
+        const revTarget = frozenRevisionTargetFromRender(n.frozenRender!);
+        if (revTarget === null || frozenById.has(revTarget)) {
+          frozenById.set(n.id, n);
+          pending.delete(n);
+          progressed = true;
+        }
+      }
+    }
+    frozenSpine = frozenCandidates.filter((n) => frozenById.has(n.id));
+  }
   const fresh = args.zone1Candidates
-    .filter((n) => !frozenIds.has(n.id))
+    .filter((n) => !frozenById.has(n.id))
     .sort((a, b) => a.seq - b.seq);
 
   const frozenTokens = frozenSpine.reduce((sum, n) => sum + countTokens(n.frozenRender!) + 1, 0);
@@ -173,7 +280,8 @@ function planZone1Blocks(args: {
   const admitted: GraphNode[] = [];
   const overFrozenCap = frozenSpine.length > 0 && frozenTokens > args.zone1Cap;
   for (const node of fresh) {
-    const revising = frozenRevisionTargetId(node, args.edges, byId) !== null;
+    const revising =
+      args.useFrozenPrefix && frozenRevisionTargetId(node, args.edges, frozenById) !== null;
     if (overFrozenCap && node.kind === "task_frame" && !revising) {
       demotedTaskFrames.push(node);
       continue;
@@ -220,14 +328,16 @@ function planZone1Blocks(args: {
       renderedText: text,
       tokens: countTokens(text) + 1,
       placement: text.startsWith("<revision ") ? "outside" : "inside",
-      emitEntry: node.status === "active",
+      emitEntry: args.activeNodeIds.has(node.id),
     });
   }
 
   const freezeWrites: Array<{ id: string; text: string }> = [];
   for (const node of admitted) {
     const lod = lodById.get(node.id)!;
-    const revOf = frozenRevisionTargetId(node, args.edges, byId);
+    const revOf = args.useFrozenPrefix
+      ? frozenRevisionTargetId(node, args.edges, frozenById)
+      : null;
     const inner = args.render(node, lod).text;
     const renderedText = revOf
       ? `<revision of="${revOf}" v="${node.version}">\n${inner}\n</revision>`
@@ -240,7 +350,9 @@ function planZone1Blocks(args: {
       placement: revOf ? "outside" : "inside",
       emitEntry: true,
     });
-    freezeWrites.push({ id: node.id, text: renderedText });
+    if (args.useFrozenPrefix && !node.frozenRender) {
+      freezeWrites.push({ id: node.id, text: renderedText });
+    }
   }
 
   return {
@@ -251,7 +363,10 @@ function planZone1Blocks(args: {
   };
 }
 
-function buildForwardResolutionMap(nodes: readonly GraphNode[]): Map<string, GraphNode | null> {
+function buildForwardResolutionMap(
+  nodes: readonly GraphNode[],
+  activeIdSet: ReadonlySet<string>,
+): Map<string, GraphNode | null> {
   const byId = new Map<string, GraphNode>();
   for (const n of nodes) byId.set(n.id, n);
 
@@ -259,11 +374,17 @@ function buildForwardResolutionMap(nodes: readonly GraphNode[]): Map<string, Gra
   for (const n of nodes) {
     let curr: GraphNode | undefined = n;
     const seen = new Set<string>();
-    while (curr && curr.status === "superseded" && curr.supersededBy && !seen.has(curr.id)) {
+    while (
+      curr &&
+      !activeIdSet.has(curr.id) &&
+      curr.status === "superseded" &&
+      curr.supersededBy &&
+      !seen.has(curr.id)
+    ) {
       seen.add(curr.id);
       curr = byId.get(curr.supersededBy);
     }
-    if (curr && curr.status === "active") {
+    if (curr && activeIdSet.has(curr.id)) {
       resolved.set(n.id, curr);
     } else {
       resolved.set(n.id, null);
@@ -447,6 +568,60 @@ export function validateCompileOptions(raw: unknown): Omit<CompileOptions, "grap
       );
     }
     out.previousTokenIds = raw.previousTokenIds;
+  }
+
+  if (raw.viewerScopes !== undefined) {
+    if (
+      !Array.isArray(raw.viewerScopes) ||
+      !raw.viewerScopes.every((scope) => typeof scope === "string")
+    ) {
+      throw new ContextGraphError(
+        "'viewerScopes' must be an array of strings",
+        "VALIDATION_ERROR",
+        400,
+      );
+    }
+    out.viewerScopes = raw.viewerScopes
+      .map((scope) => scope.trim())
+      .filter((scope) => scope.length > 0);
+  }
+
+  if (raw.asOfValidTime !== undefined) {
+    if (typeof raw.asOfValidTime !== "string") {
+      throw new ContextGraphError(
+        "'asOfValidTime' must be a valid ISO timestamp string",
+        "VALIDATION_ERROR",
+        400,
+      );
+    }
+    const trimmed = raw.asOfValidTime.trim();
+    if (!trimmed || !isValidIsoTimestamp(trimmed)) {
+      throw new ContextGraphError(
+        "'asOfValidTime' must be a valid ISO timestamp string",
+        "VALIDATION_ERROR",
+        400,
+      );
+    }
+    out.asOfValidTime = trimmed;
+  }
+
+  if (raw.asOfRecordedTime !== undefined) {
+    if (typeof raw.asOfRecordedTime !== "string") {
+      throw new ContextGraphError(
+        "'asOfRecordedTime' must be a valid ISO timestamp string",
+        "VALIDATION_ERROR",
+        400,
+      );
+    }
+    const trimmed = raw.asOfRecordedTime.trim();
+    if (!trimmed || !isValidIsoTimestamp(trimmed)) {
+      throw new ContextGraphError(
+        "'asOfRecordedTime' must be a valid ISO timestamp string",
+        "VALIDATION_ERROR",
+        400,
+      );
+    }
+    out.asOfRecordedTime = trimmed;
   }
 
   return out;
@@ -851,6 +1026,10 @@ interface CompactMarkdownBuildArgs {
   isPriorityFileNode: (n: GraphNode) => boolean;
   supersededOccluded: number;
   retractedPruned: number;
+  aclFilteredCount: number;
+  temporalFilteredCount: number;
+  isScopedView: boolean;
+  hasTemporalFilter: boolean;
   fullLinearTokens: number;
 }
 
@@ -874,6 +1053,10 @@ function compileCompactMarkdown(args: CompactMarkdownBuildArgs): CompileResult {
     isPriorityFileNode,
     supersededOccluded,
     retractedPruned,
+    aclFilteredCount,
+    temporalFilteredCount,
+    isScopedView,
+    hasTemporalFilter,
     fullLinearTokens,
   } = args;
 
@@ -1559,7 +1742,9 @@ function compileCompactMarkdown(args: CompactMarkdownBuildArgs): CompileResult {
     zone: entry.zone,
   }));
 
-  const prevTokenIds = options.previousTokenIds ?? graph.lastCompiledTokenIds;
+  const isolateSharedCache = isScopedView || hasTemporalFilter;
+  const prevTokenIds =
+    options.previousTokenIds ?? (isolateSharedCache ? [] : graph.lastCompiledTokenIds);
   const prefixCachedTokens =
     prevTokenIds.length > 0 ? longestCommonPrefixLength(prevTokenIds, tokenIds) : 0;
   const totalTokens = tokenIds.length;
@@ -1573,7 +1758,11 @@ function compileCompactMarkdown(args: CompactMarkdownBuildArgs): CompileResult {
   const actualZone2Tokens = countTokens(zone2Text);
   const framingTokens = Math.max(0, totalTokens - actualZone1Tokens - actualZone2Tokens);
 
-  if (options.recordCacheState !== false && options.previousTokenIds === undefined) {
+  const shouldRecordCache =
+    options.previousTokenIds === undefined &&
+    !isScopedView &&
+    (hasTemporalFilter ? options.recordCacheState === true : options.recordCacheState !== false);
+  if (shouldRecordCache) {
     store.saveCompiledTokens(graph.id, tokenIds);
   }
 
@@ -1610,6 +1799,8 @@ function compileCompactMarkdown(args: CompactMarkdownBuildArgs): CompileResult {
       lodCounts,
       compressionRatioVsFullLinear:
         fullLinearTokens > 0 ? Math.round((totalTokens / fullLinearTokens) * 10000) / 10000 : 1,
+      aclFilteredCount,
+      temporalFilteredCount,
     },
   };
 }
@@ -1636,25 +1827,102 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
       : 0.45;
   const pprAlpha = effectiveOptions.pprAlpha ?? 0.85;
   const pprIterations = effectiveOptions.pprIterations ?? 20;
+  const viewerScopes = effectiveOptions.viewerScopes;
+  const isScopedView = viewerScopes !== undefined && !viewerScopes.includes("*");
+  const asOfValidTime = effectiveOptions.asOfValidTime;
+  const asOfRecordedTime = effectiveOptions.asOfRecordedTime;
+  const hasRecordedTime = asOfRecordedTime !== undefined;
+  const hasTemporalFilter = asOfValidTime !== undefined || hasRecordedTime;
 
-  const resolutionMap = buildForwardResolutionMap(nodes);
-  const excludedNodes: ExcludedNodeEntry[] = [];
+  // Step 1 (Pre-PPR): Enforce viewerScopes ACL gate first so restricted nodes
+  // never influence temporal classification, forward resolution, PPR, or Zone 1.
+  const visibleNodes: GraphNode[] = [];
+  const visibleById = new Map<string, GraphNode>();
+  const visibleIdSet = new Set<string>();
+  const provisionalActive: GraphNode[] = [];
+
+  for (const n of nodes) {
+    if (!isNodeVisibleToScopes(n, viewerScopes)) {
+      continue;
+    }
+    visibleNodes.push(n);
+    visibleById.set(n.id, n);
+    visibleIdSet.add(n.id);
+
+    if (hasTemporalFilter) {
+      if (!isNodeInTemporalWindow(n, asOfValidTime, asOfRecordedTime)) {
+        continue;
+      }
+      if (n.status === "retracted" && !hasRecordedTime) {
+        continue;
+      }
+      provisionalActive.push(n);
+    } else if (n.status === "active") {
+      provisionalActive.push(n);
+    }
+  }
+
+  // In valid-time-only queries (no asOfRecordedTime rollback), a superseded node
+  // (e.g. a resolved-conflict loser or an entry with an overlapping explicit validTo)
+  // must stay occluded whenever a visible successor is also active in the same window.
   const activeNodes: GraphNode[] = [];
+  const activeNodeIdSet = new Set<string>();
+  if (hasTemporalFilter && !hasRecordedTime) {
+    const provisionalIds = new Set(provisionalActive.map((n) => n.id));
+    for (const n of provisionalActive) {
+      let occludedByInWindowSuccessor = false;
+      if (n.status === "superseded" && n.supersededBy) {
+        const seen = new Set<string>([n.id]);
+        let curr = visibleById.get(n.supersededBy);
+        while (curr && !seen.has(curr.id)) {
+          if (provisionalIds.has(curr.id)) {
+            occludedByInWindowSuccessor = true;
+            break;
+          }
+          seen.add(curr.id);
+          curr = curr.supersededBy ? visibleById.get(curr.supersededBy) : undefined;
+        }
+      }
+      if (!occludedByInWindowSuccessor) {
+        activeNodes.push(n);
+        activeNodeIdSet.add(n.id);
+      }
+    }
+  } else {
+    for (const n of provisionalActive) {
+      activeNodes.push(n);
+      activeNodeIdSet.add(n.id);
+    }
+  }
+
+  const resolutionMap = buildForwardResolutionMap(visibleNodes, activeNodeIdSet);
+  const excludedNodes: ExcludedNodeEntry[] = [];
+  let aclFilteredCount = 0;
+  let temporalFilteredCount = 0;
   let supersededOccluded = 0;
   let retractedPruned = 0;
   let fullLinearTokens = 0;
 
   for (const n of nodes) {
+    if (!visibleIdSet.has(n.id)) {
+      aclFilteredCount++;
+      // Never push ACL-hidden nodes into excludedNodes (would leak node.id / resourceKey).
+      continue;
+    }
+
     fullLinearTokens += n.tokens;
-    if (n.status === "superseded") {
-      supersededOccluded++;
+    if (activeNodeIdSet.has(n.id)) {
+      continue;
+    }
+
+    if (hasTemporalFilter && !isNodeInTemporalWindow(n, asOfValidTime, asOfRecordedTime)) {
+      temporalFilteredCount++;
       excludedNodes.push({
         id: n.id,
         kind: n.kind,
         resourceKey: n.resourceKey,
         version: n.version,
-        reason: "superseded",
-        supersededBy: resolutionMap.get(n.id)?.id ?? n.supersededBy,
+        reason: "out_of_temporal_window",
         tokensSaved: n.tokens,
       });
     } else if (n.status === "retracted") {
@@ -1668,7 +1936,19 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
         tokensSaved: n.tokens,
       });
     } else {
-      activeNodes.push(n);
+      supersededOccluded++;
+      const resolvedTarget = resolutionMap.get(n.id)?.id;
+      const fallbackTarget =
+        n.supersededBy && visibleIdSet.has(n.supersededBy) ? n.supersededBy : null;
+      excludedNodes.push({
+        id: n.id,
+        kind: n.kind,
+        resourceKey: n.resourceKey,
+        version: n.version,
+        reason: "superseded",
+        supersededBy: resolvedTarget ?? fallbackTarget,
+        tokensSaved: n.tokens,
+      });
     }
   }
 
@@ -1720,7 +2000,7 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
   activeNodes.forEach((n, idx) => activeIndex.set(n.id, idx));
   const N = activeNodes.length;
   const maxTurn = activeNodes.reduce((m, n) => Math.max(m, n.turn), 1);
-  const focusSet = new Set(options.focusNodeIds ?? []);
+  const focusSet = new Set(effectiveOptions.focusNodeIds ?? []);
   const queryEmbedding = focusQuery ? embedText(focusQuery) : null;
 
   const seed = new Float64Array(N);
@@ -1765,6 +2045,12 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
 
   for (const e of edges) {
     if (e.kind === "supersedes") continue;
+    if (
+      asOfRecordedTime !== undefined &&
+      compareTimestamps(e.createdAt, asOfRecordedTime) > 0
+    ) {
+      continue;
+    }
     const resolvedSrc = resolutionMap.get(e.sourceId);
     const resolvedTgt = resolutionMap.get(e.targetId);
     if (!resolvedSrc || !resolvedTgt || resolvedSrc.id === resolvedTgt.id) continue;
@@ -1943,11 +2229,11 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
     return base * kindMult * scopeBoost * (isLatestUser ? 2.5 : 1.0);
   };
 
-  if (options.format === "compact_markdown") {
+  if (effectiveOptions.format === "compact_markdown") {
     return compileCompactMarkdown({
       store,
       graph,
-      options,
+      options: effectiveOptions,
       focusQuery,
       activeScope,
       maxTokens,
@@ -1963,16 +2249,22 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
       isPriorityFileNode,
       supersededOccluded,
       retractedPruned,
+      aclFilteredCount,
+      temporalFilteredCount,
+      isScopedView,
+      hasTemporalFilter,
       fullLinearTokens,
     });
   }
 
   const zone1Plan = planZone1Blocks({
-    nodes,
+    nodes: visibleNodes,
     edges,
     zone1Candidates,
+    activeNodeIds: activeNodeIdSet,
     zone1Cap,
     maxTokens,
+    useFrozenPrefix: !hasTemporalFilter && !isScopedView,
     render: getRendered,
   });
   zone1Blocks = zone1Plan.blocks;
@@ -2330,7 +2622,10 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
   }));
 
   // Exact Token-Level Prefix KV-Cache Accounting
-  const prevTokenIds = options.previousTokenIds ?? graph.lastCompiledTokenIds;
+  const isolateSharedCache = isScopedView || hasTemporalFilter;
+  const prevTokenIds =
+    effectiveOptions.previousTokenIds ??
+    (isolateSharedCache ? [] : graph.lastCompiledTokenIds);
   const prefixCachedTokens =
     prevTokenIds.length > 0 ? longestCommonPrefixLength(prevTokenIds, tokenIds) : 0;
   const totalTokens = tokenIds.length;
@@ -2344,7 +2639,13 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
   const actualZone2Tokens = zone2Entries.reduce((acc, e) => acc + e.tokens, 0);
   const framingTokens = Math.max(0, totalTokens - actualZone1Tokens - actualZone2Tokens);
 
-  if (options.recordCacheState !== false && options.previousTokenIds === undefined) {
+  const shouldRecordCache =
+    effectiveOptions.previousTokenIds === undefined &&
+    !isScopedView &&
+    (hasTemporalFilter
+      ? effectiveOptions.recordCacheState === true
+      : effectiveOptions.recordCacheState !== false);
+  if (shouldRecordCache) {
     store.saveCompiledTokens(graph.id, tokenIds);
   }
 
@@ -2353,8 +2654,8 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
     focusQuery,
     activeScope,
     maxTokens,
-    messages: options.format === "prompt" ? [] : messages,
-    promptText: options.format === "messages" ? "" : finalPromptText,
+    messages: effectiveOptions.format === "prompt" ? [] : messages,
+    promptText: effectiveOptions.format === "messages" ? "" : finalPromptText,
     agentLoopMessages,
     tokenIds,
     zone1Nodes: zone1Entries,
@@ -2381,6 +2682,8 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
       lodCounts,
       compressionRatioVsFullLinear:
         fullLinearTokens > 0 ? Math.round((totalTokens / fullLinearTokens) * 10000) / 10000 : 1,
+      aclFilteredCount,
+      temporalFilteredCount,
     },
   };
 }

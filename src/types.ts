@@ -29,6 +29,22 @@ export const NODE_STATUSES = [
 
 export type NodeStatus = (typeof NODE_STATUSES)[number];
 
+/** Provenance/authority tiers used by the shared hot graph. */
+export const NODE_AUTHORITIES = ["human_pinned", "kb_verified", "agent_proposal"] as const;
+
+export type NodeAuthority = (typeof NODE_AUTHORITIES)[number];
+
+export const EVIDENCE_REF_KINDS = ["eakb_span", "im_event", "file", "url"] as const;
+
+export type EvidenceRefKind = (typeof EVIDENCE_REF_KINDS)[number];
+
+export interface EvidenceRef {
+  kind: EvidenceRefKind;
+  ref: string;
+  digest?: string;
+  label?: string;
+}
+
 export const EDGE_KINDS = [
   "depends_on",
   "supersedes",
@@ -101,6 +117,18 @@ export interface GraphNode {
   metadata: Record<string, unknown>;
   /** Byte-stable Zone 1 render captured the first time the node was compiled. */
   frozenRender: string | null;
+  /** Agent or user responsible for producing this node. */
+  authorId: string | null;
+  /** Provenance authority used by the CAS/authority guard. */
+  authority: NodeAuthority;
+  /** ACL scopes which may view this node. An empty list is public. */
+  aclScopes: string[];
+  /** Bi-temporal validity interval. All values are ISO timestamps. */
+  validFrom: string;
+  validTo: string | null;
+  recordedAt: string;
+  invalidatedAt: string | null;
+  evidenceRefs: EvidenceRef[];
   createdAt: string;
   updatedAt: string;
 }
@@ -124,6 +152,15 @@ export interface AddNodeInput {
   summarizes?: string[];
   elaborates?: string[];
   conflictsWith?: string[];
+  authorId?: string | null;
+  authority?: NodeAuthority;
+  aclScopes?: string[];
+  expectedParentNodeId?: string;
+  expectedVersion?: number;
+  onConflict?: "fork_conflict" | "reject";
+  validFrom?: string;
+  validTo?: string | null;
+  evidenceRefs?: EvidenceRef[];
 }
 
 export interface ExpandedNode {
@@ -303,7 +340,13 @@ export interface ExcludedNodeEntry {
   kind: NodeKind;
   resourceKey: string | null;
   version: number;
-  reason: "superseded" | "retracted" | "budget_pruned" | "summarized";
+  reason:
+    | "superseded"
+    | "retracted"
+    | "budget_pruned"
+    | "summarized"
+    | "acl_filtered"
+    | "out_of_temporal_window";
   supersededBy?: string | null;
   tokensSaved: number;
 }
@@ -315,6 +358,88 @@ export interface ConflictWarning {
   sourceExcerpt: string;
   targetExcerpt: string;
   includedInContext: boolean;
+}
+
+export interface ResolveConflictInput {
+  winnerNodeId: string;
+  loserNodeId: string;
+}
+
+export interface ResolveConflictResult {
+  winner: GraphNode;
+  loser: GraphNode;
+  supersedesEdge: GraphEdge;
+}
+
+export interface TimelineQueryOptions {
+  resourceKey?: string;
+  viewerScopes?: string[];
+  asOfValidTime?: string;
+  asOfRecordedTime?: string;
+}
+
+/** A timeline row is a node plus the graph's temporal/provenance fields. */
+export interface TimelineEntry extends GraphNode {}
+
+export interface ForkGraphInput {
+  id?: string;
+  graphId?: string;
+  childGraphId?: string;
+  name?: string;
+  description?: string;
+  scope?: string;
+  viewerScopes?: string[];
+}
+
+export interface ForkGraphResult {
+  graph: GraphRecord;
+  graphId?: string;
+  childGraph?: GraphRecord;
+  childGraphId?: string;
+  nodeIdMap: Record<string, string>;
+  copiedNodeIds: string[];
+}
+
+export interface MergeGraphInput {
+  sourceGraphId: string;
+  viewerScopes?: string[];
+}
+
+export interface MergeGraphResult {
+  graphId: string;
+  addedNodes: GraphNode[];
+  skippedNodeIds: string[];
+  conflicts: GraphEdge[];
+  addedEdges: GraphEdge[];
+  mergedNodeIds?: string[];
+  conflictEdges?: GraphEdge[];
+}
+
+export interface KnowledgeBundleOptions {
+  viewerScopes?: string[];
+  kinds?: NodeKind[];
+  minAuthority?: NodeAuthority;
+}
+
+export interface KnowledgeBundleItem {
+  nodeId: string;
+  id?: string;
+  content: string;
+  summary: string;
+  kind: NodeKind;
+  authorId: string | null;
+  authority: NodeAuthority;
+  evidenceRefs: EvidenceRef[];
+  dependsOn: string[];
+  validFrom: string;
+}
+
+export interface KnowledgeBundle {
+  graphId: string;
+  generatedAt: string;
+  items: KnowledgeBundleItem[];
+  markdown: string;
+  summary?: string;
 }
 
 export interface KvCacheMetrics {
@@ -349,6 +474,9 @@ export interface CompileOptions {
   maxOutputChars?: number;
   recordCacheState?: boolean;
   previousTokenIds?: number[];
+  viewerScopes?: string[];
+  asOfValidTime?: string;
+  asOfRecordedTime?: string;
 }
 
 export type ToolFamily = "file" | "command" | "search" | "other";
@@ -453,6 +581,8 @@ export interface CompileResult {
     closureAdditions: number;
     lodCounts: Record<LodLevel, number>;
     compressionRatioVsFullLinear: number;
+    aclFilteredCount?: number;
+    temporalFilteredCount?: number;
   };
 }
 
@@ -528,5 +658,24 @@ export class NotFoundError extends ContextGraphError {
   constructor(message: string) {
     super(message, "NOT_FOUND", 404);
     this.name = "NotFoundError";
+  }
+}
+
+export class ConflictError extends ContextGraphError {
+  readonly resourceKey: string;
+  readonly expectedParentNodeId?: string;
+  readonly actualHeadNodeId: string;
+
+  constructor(
+    resourceKey: string,
+    actualHeadNodeId: string,
+    expectedParentNodeId?: string,
+    message = `CAS conflict for resource ${resourceKey}`,
+  ) {
+    super(message, "CAS_CONFLICT", 409);
+    this.name = "ConflictError";
+    this.resourceKey = resourceKey;
+    this.actualHeadNodeId = actualHeadNodeId;
+    this.expectedParentNodeId = expectedParentNodeId;
   }
 }
