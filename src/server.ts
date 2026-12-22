@@ -10,14 +10,27 @@ import {
 } from "./artifact-engine.ts";
 import { runBenchmark } from "./benchmark.ts";
 import { compileContext, validateCompileOptions } from "./compiler.ts";
-import { GraphStore } from "./graph-store.ts";
+import { GraphStore, isNodeVisibleToScopes } from "./graph-store.ts";
 import { handleMcpJsonRpc, type JsonRpcResponse } from "./mcp.ts";
 import {
+  ConflictError,
   ContextGraphError,
+  EVIDENCE_REF_KINDS,
+  NODE_AUTHORITIES,
+  NODE_KINDS,
   type AddEdgeInput,
   type AddNodeInput,
   type CreateGraphInput,
+  type EvidenceRef,
+  type ForkGraphInput,
+  type GraphNode,
   type IngestTurnInput,
+  type KnowledgeBundleOptions,
+  type MergeGraphInput,
+  type NodeAuthority,
+  type NodeKind,
+  type ResolveConflictInput,
+  type TimelineQueryOptions,
   type UpdateNodePatch,
 } from "./types.ts";
 
@@ -241,6 +254,241 @@ function sendText(res: ServerResponse, statusCode: number, text: string, origin?
   res.end(text);
 }
 
+function validationError(message: string): never {
+  throw new ContextGraphError(message, "VALIDATION_ERROR", 400);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function requireNonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    validationError(`'${field}' must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function parseViewerScopesQuery(params: URLSearchParams): string[] | undefined {
+  if (!params.has("viewerScopes")) return undefined;
+  const scopes: string[] = [];
+  for (const value of params.getAll("viewerScopes")) {
+    for (const part of value.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) scopes.push(trimmed);
+    }
+  }
+  return scopes;
+}
+
+function parseOptionalIsoQuery(params: URLSearchParams, field: "asOfValidTime" | "asOfRecordedTime"): string | undefined {
+  if (!params.has(field)) return undefined;
+  const raw = params.get(field) ?? "";
+  const validated = validateCompileOptions({ [field]: raw });
+  return validated[field];
+}
+
+function parseTimelineQuery(params: URLSearchParams): TimelineQueryOptions {
+  const opts: TimelineQueryOptions = {};
+  if (params.has("resourceKey")) {
+    opts.resourceKey = requireNonEmptyString(params.get("resourceKey") ?? "", "resourceKey");
+  }
+  const viewerScopes = parseViewerScopesQuery(params);
+  if (viewerScopes !== undefined) opts.viewerScopes = viewerScopes;
+  const asOfValidTime = parseOptionalIsoQuery(params, "asOfValidTime");
+  if (asOfValidTime !== undefined) opts.asOfValidTime = asOfValidTime;
+  const asOfRecordedTime = parseOptionalIsoQuery(params, "asOfRecordedTime");
+  if (asOfRecordedTime !== undefined) opts.asOfRecordedTime = asOfRecordedTime;
+  return opts;
+}
+
+function parseTimelineBody(body: Record<string, unknown>): TimelineQueryOptions {
+  const compiled = validateCompileOptions({
+    viewerScopes: body.viewerScopes,
+    asOfValidTime: body.asOfValidTime,
+    asOfRecordedTime: body.asOfRecordedTime,
+  });
+  const opts: TimelineQueryOptions = {};
+  if (body.resourceKey !== undefined) {
+    opts.resourceKey = requireNonEmptyString(body.resourceKey, "resourceKey");
+  }
+  if (compiled.viewerScopes !== undefined) opts.viewerScopes = compiled.viewerScopes;
+  if (compiled.asOfValidTime !== undefined) opts.asOfValidTime = compiled.asOfValidTime;
+  if (compiled.asOfRecordedTime !== undefined) opts.asOfRecordedTime = compiled.asOfRecordedTime;
+  return opts;
+}
+
+function parseKindsQuery(params: URLSearchParams): NodeKind[] | undefined {
+  if (!params.has("kinds")) return undefined;
+  const kinds: NodeKind[] = [];
+  for (const value of params.getAll("kinds")) {
+    for (const part of value.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      if (!NODE_KINDS.includes(trimmed as NodeKind)) {
+        validationError(`Invalid 'kinds' value '${trimmed}'`);
+      }
+      kinds.push(trimmed as NodeKind);
+    }
+  }
+  return kinds;
+}
+
+function parseKnowledgeBundleQuery(params: URLSearchParams): KnowledgeBundleOptions {
+  const opts: KnowledgeBundleOptions = {};
+  const viewerScopes = parseViewerScopesQuery(params);
+  if (viewerScopes !== undefined) opts.viewerScopes = viewerScopes;
+  const kinds = parseKindsQuery(params);
+  if (kinds !== undefined) opts.kinds = kinds;
+  if (params.has("minAuthority")) {
+    const minAuthority = requireNonEmptyString(params.get("minAuthority") ?? "", "minAuthority");
+    if (!NODE_AUTHORITIES.includes(minAuthority as NodeAuthority)) {
+      validationError(`Invalid 'minAuthority' value '${minAuthority}'`);
+    }
+    opts.minAuthority = minAuthority as NodeAuthority;
+  }
+  return opts;
+}
+
+function parseKnowledgeBundleBody(body: Record<string, unknown>): KnowledgeBundleOptions {
+  const compiled = validateCompileOptions({ viewerScopes: body.viewerScopes });
+  const opts: KnowledgeBundleOptions = {};
+  if (compiled.viewerScopes !== undefined) opts.viewerScopes = compiled.viewerScopes;
+  if (body.kinds !== undefined) {
+    if (!Array.isArray(body.kinds) || !body.kinds.every((kind) => typeof kind === "string")) {
+      validationError("'kinds' must be an array of strings");
+    }
+    const kinds: NodeKind[] = [];
+    for (const kind of body.kinds) {
+      const trimmed = kind.trim();
+      if (!trimmed) continue;
+      if (!NODE_KINDS.includes(trimmed as NodeKind)) {
+        validationError(`Invalid 'kinds' value '${trimmed}'`);
+      }
+      kinds.push(trimmed as NodeKind);
+    }
+    opts.kinds = kinds;
+  }
+  if (body.minAuthority !== undefined) {
+    if (typeof body.minAuthority !== "string" || !NODE_AUTHORITIES.includes(body.minAuthority as NodeAuthority)) {
+      validationError(`Invalid 'minAuthority' value '${String(body.minAuthority)}'`);
+    }
+    opts.minAuthority = body.minAuthority as NodeAuthority;
+  }
+  return opts;
+}
+
+function parseResolveConflictBody(body: Record<string, unknown>): ResolveConflictInput {
+  return {
+    winnerNodeId: requireNonEmptyString(body.winnerNodeId, "winnerNodeId"),
+    loserNodeId: requireNonEmptyString(body.loserNodeId, "loserNodeId"),
+  };
+}
+
+function parseOptionalStringField(body: Record<string, unknown>, field: string): string | undefined {
+  if (body[field] === undefined) return undefined;
+  if (typeof body[field] !== "string") {
+    validationError(`'${field}' must be a string`);
+  }
+  return body[field];
+}
+
+function parseForkGraphBody(body: Record<string, unknown>): ForkGraphInput {
+  const compiled = validateCompileOptions({ viewerScopes: body.viewerScopes });
+  const input: ForkGraphInput = {};
+  const id = parseOptionalStringField(body, "id");
+  if (id !== undefined) input.id = id;
+  const graphId = parseOptionalStringField(body, "graphId");
+  if (graphId !== undefined) input.graphId = graphId;
+  const childGraphId = parseOptionalStringField(body, "childGraphId");
+  if (childGraphId !== undefined) input.childGraphId = childGraphId;
+  const name = parseOptionalStringField(body, "name");
+  if (name !== undefined) input.name = name;
+  const description = parseOptionalStringField(body, "description");
+  if (description !== undefined) input.description = description;
+  const scope = parseOptionalStringField(body, "scope");
+  if (scope !== undefined) input.scope = scope;
+  if (compiled.viewerScopes !== undefined) input.viewerScopes = compiled.viewerScopes;
+  return input;
+}
+
+function parseMergeGraphBody(body: Record<string, unknown>): MergeGraphInput {
+  const compiled = validateCompileOptions({ viewerScopes: body.viewerScopes });
+  const input: MergeGraphInput = {
+    sourceGraphId: requireNonEmptyString(body.sourceGraphId, "sourceGraphId"),
+  };
+  if (compiled.viewerScopes !== undefined) input.viewerScopes = compiled.viewerScopes;
+  return input;
+}
+
+function validateEvidenceRefs(raw: unknown): EvidenceRef[] {
+  if (!Array.isArray(raw)) {
+    validationError("'evidenceRefs' must be an array");
+  }
+  const refs: EvidenceRef[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) {
+      validationError("Each evidenceRefs item must be an object");
+    }
+    if (typeof item.kind !== "string" || !EVIDENCE_REF_KINDS.includes(item.kind as EvidenceRef["kind"])) {
+      validationError(`Invalid evidenceRefs.kind '${String(item.kind)}'`);
+    }
+    const ref = requireNonEmptyString(item.ref, "evidenceRefs.ref");
+    const parsed: EvidenceRef = { kind: item.kind as EvidenceRef["kind"], ref };
+    if (item.digest !== undefined) {
+      if (typeof item.digest !== "string") validationError("'evidenceRefs.digest' must be a string");
+      parsed.digest = item.digest;
+    }
+    if (item.label !== undefined) {
+      if (typeof item.label !== "string") validationError("'evidenceRefs.label' must be a string");
+      parsed.label = item.label;
+    }
+    refs.push(parsed);
+  }
+  return refs;
+}
+
+function validateAddNodeV03Fields(body: Record<string, unknown>): void {
+  if (body.authorId !== undefined && body.authorId !== null && typeof body.authorId !== "string") {
+    validationError("'authorId' must be a string or null");
+  }
+  if (body.authority !== undefined) {
+    if (typeof body.authority !== "string" || !NODE_AUTHORITIES.includes(body.authority as NodeAuthority)) {
+      validationError(`Invalid authority '${String(body.authority)}'`);
+    }
+  }
+  if (body.aclScopes !== undefined) {
+    if (!Array.isArray(body.aclScopes) || !body.aclScopes.every((scope) => typeof scope === "string")) {
+      validationError("'aclScopes' must be an array of strings");
+    }
+  }
+  if (body.expectedParentNodeId !== undefined) {
+    requireNonEmptyString(body.expectedParentNodeId, "expectedParentNodeId");
+  }
+  if (body.expectedVersion !== undefined) {
+    if (typeof body.expectedVersion !== "number" || !Number.isInteger(body.expectedVersion) || body.expectedVersion < 1) {
+      validationError("'expectedVersion' must be an integer >= 1");
+    }
+  }
+  if (body.onConflict !== undefined && body.onConflict !== "fork_conflict" && body.onConflict !== "reject") {
+    validationError(`Invalid onConflict '${String(body.onConflict)}'`);
+  }
+  if (body.validFrom !== undefined) {
+    validateCompileOptions({ asOfValidTime: body.validFrom });
+  }
+  if (body.validTo !== undefined && body.validTo !== null) {
+    validateCompileOptions({ asOfValidTime: body.validTo });
+  }
+  if (body.evidenceRefs !== undefined) {
+    validateEvidenceRefs(body.evidenceRefs);
+  }
+}
+
+function filterNodesByViewerScopes(nodes: GraphNode[], viewerScopes: string[] | undefined): GraphNode[] {
+  if (viewerScopes === undefined) return nodes;
+  return nodes.filter((node) => isNodeVisibleToScopes(node, viewerScopes));
+}
+
 export function createContextGraphServer(
   options: ContextGraphServerOptions = {},
 ): ContextGraphServerInstance {
@@ -438,6 +686,16 @@ export function createContextGraphServer(
 
         if (!subPath && method === "GET") {
           const snapshot = store.getGraphSnapshot(graphId);
+          const viewerScopes = parseViewerScopesQuery(parsedUrl.searchParams);
+          if (viewerScopes !== undefined) {
+            const nodes = filterNodesByViewerScopes(snapshot.nodes, viewerScopes);
+            const visibleIds = new Set(nodes.map((node) => node.id));
+            const edges = snapshot.edges.filter(
+              (edge) => visibleIds.has(edge.sourceId) && visibleIds.has(edge.targetId),
+            );
+            sendJson(res, 200, { ok: true, graph: snapshot.graph, stats: snapshot.stats, nodes, edges }, origin);
+            return;
+          }
           sendJson(res, 200, { ok: true, ...snapshot }, origin);
           return;
         }
@@ -450,13 +708,15 @@ export function createContextGraphServer(
 
         if (subPath === "nodes" && method === "POST") {
           const body = await readJsonBody(req);
+          validateAddNodeV03Fields(body);
           const node = store.addNode(graphId, body as unknown as AddNodeInput);
           sendJson(res, 201, { ok: true, node }, origin);
           return;
         }
 
         if (subPath === "nodes" && method === "GET") {
-          const nodes = store.listNodes(graphId);
+          const viewerScopes = parseViewerScopesQuery(parsedUrl.searchParams);
+          const nodes = filterNodesByViewerScopes(store.listNodes(graphId), viewerScopes);
           sendJson(res, 200, { ok: true, nodes }, origin);
           return;
         }
@@ -464,6 +724,17 @@ export function createContextGraphServer(
         const nodeItemMatch = subPath.match(/^nodes\/([^/]+)$/);
         if (nodeItemMatch && method === "GET") {
           const nodeId = decodeURIComponent(nodeItemMatch[1]!);
+          const viewerScopes = parseViewerScopesQuery(parsedUrl.searchParams);
+          if (viewerScopes !== undefined) {
+            const node = store.getNode(graphId, nodeId);
+            if (!isNodeVisibleToScopes(node, viewerScopes)) {
+              throw new ContextGraphError(
+                `Node '${nodeId}' not found in graph '${graphId}'`,
+                "NOT_FOUND",
+                404,
+              );
+            }
+          }
           const expanded = store.expandNode(graphId, nodeId);
           sendJson(res, 200, { ok: true, ...expanded }, origin);
           return;
@@ -583,6 +854,50 @@ export function createContextGraphServer(
           return;
         }
 
+        if ((subPath === "timeline" && method === "GET") || (subPath === "timeline" && method === "POST")) {
+          const opts =
+            method === "GET"
+              ? parseTimelineQuery(parsedUrl.searchParams)
+              : parseTimelineBody(await readJsonBody(req));
+          const entries = store.queryTimeline(graphId, opts);
+          sendJson(res, 200, { ok: true, graphId, entries }, origin);
+          return;
+        }
+
+        if (subPath === "conflicts/resolve" && method === "POST") {
+          const body = await readJsonBody(req);
+          const result = store.resolveConflict(graphId, parseResolveConflictBody(body));
+          sendJson(res, 200, { ok: true, ...result }, origin);
+          return;
+        }
+
+        if (subPath === "fork" && method === "POST") {
+          const body = await readJsonBody(req);
+          const result = store.forkGraph(graphId, parseForkGraphBody(body));
+          sendJson(res, 201, { ok: true, ...result }, origin);
+          return;
+        }
+
+        if (subPath === "merge" && method === "POST") {
+          const body = await readJsonBody(req);
+          const result = store.mergeGraph(graphId, parseMergeGraphBody(body));
+          sendJson(res, 200, { ok: true, ...result }, origin);
+          return;
+        }
+
+        if (
+          (subPath === "knowledge-bundle" && method === "GET") ||
+          (subPath === "knowledge-bundle" && method === "POST")
+        ) {
+          const opts =
+            method === "GET"
+              ? parseKnowledgeBundleQuery(parsedUrl.searchParams)
+              : parseKnowledgeBundleBody(await readJsonBody(req));
+          const bundle = store.exportKnowledgeBundle(graphId, opts);
+          sendJson(res, 200, { ok: true, ...bundle }, origin);
+          return;
+        }
+
         if (subPath === "mermaid" && method === "GET") {
           const includeInactive = parsedUrl.searchParams.get("includeInactive") !== "false";
           const mermaid = store.toMermaid(graphId, { includeInactive });
@@ -605,6 +920,26 @@ export function createContextGraphServer(
         origin,
       );
     } catch (err) {
+      if (err instanceof ConflictError) {
+        sendJson(
+          res,
+          err.statusCode,
+          {
+            ok: false,
+            error: {
+              code: err.code,
+              message: err.message,
+              resourceKey: err.resourceKey,
+              actualHeadNodeId: err.actualHeadNodeId,
+              ...(err.expectedParentNodeId !== undefined
+                ? { expectedParentNodeId: err.expectedParentNodeId }
+                : {}),
+            },
+          },
+          origin,
+        );
+        return;
+      }
       if (err instanceof ContextGraphError) {
         sendJson(
           res,
