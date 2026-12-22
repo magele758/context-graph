@@ -86,8 +86,8 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
     assert.ok(!publicOnly.promptText.includes("SHARED_FACT"));
     assert.ok(!publicOnly.promptText.includes("SECRET_FACT"));
     assert.ok(!publicOnly.promptText.includes("SECRET_RULE"));
-    const publicAclExcluded = publicOnly.excludedNodes.filter((e) => e.reason === "acl_filtered");
-    assert.equal(publicAclExcluded.length, 4);
+    // Hidden nodes must never leak IDs or resourceKeys into excludedNodes
+    assert.equal(publicOnly.excludedNodes.length, 0);
 
     // 1c. Scoped viewer => public + intersecting scopes only
     const coreView = compileContext(store, {
@@ -116,11 +116,11 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
         m.parts.some((p) => p.text.includes("SECRET_") || p.text.includes("HSM-9")),
       ),
     );
-    const coreExcludedIds = coreView.excludedNodes
-      .filter((e) => e.reason === "acl_filtered")
-      .map((e) => e.id)
-      .sort();
-    assert.deepEqual(coreExcludedIds, ["secret_constraint", "secret_fact"]);
+    // Hidden nodes must never leak IDs or resourceKeys into excludedNodes
+    assert.equal(
+      coreView.excludedNodes.some((e) => e.id === "secret_constraint" || e.id === "secret_fact"),
+      false,
+    );
 
     // 1d. Wildcard viewerScopes => full access
     const wildcardView = compileContext(store, {
@@ -257,9 +257,12 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
     assert.ok(v1Excluded);
     assert.equal(v1Excluded.reason, "superseded");
     assert.equal(v1Excluded.supersededBy, null);
-    assert.ok(
-      supView.excludedNodes.some((e) => e.id === "doc_v2_secret" && e.reason === "acl_filtered"),
+    assert.equal(
+      supView.excludedNodes.some((e) => e.id === "doc_v2_secret"),
+      false,
+      "Hidden superseding node ID must never leak into excludedNodes",
     );
+    assert.equal(supView.diagnostics.aclFilteredCount, 1);
 
     storeWithSecrets.close();
     storeClean.close();
@@ -812,12 +815,10 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
       assert.ok(!res.promptText.includes("SECRET_JAN_DECISION"));
       assert.ok(!res.promptText.includes("SECRET_FEB_DECISION"));
 
-      const secFebExcluded = res.excludedNodes.find((e) => e.id === "sec_feb");
-      assert.ok(secFebExcluded);
       assert.equal(
-        secFebExcluded.reason,
-        "acl_filtered",
-        "ACL gate must precede temporal filtering so restricted temporal windows cannot leak",
+        res.excludedNodes.some((e) => e.id === "sec_feb" || e.id === "sec_jan"),
+        false,
+        "ACL-restricted nodes must never leak into excludedNodes even when out of temporal window",
       );
       const pubFebExcluded = res.excludedNodes.find((e) => e.id === "pub_feb");
       assert.ok(pubFebExcluded);

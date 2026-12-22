@@ -1906,14 +1906,7 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
   for (const n of nodes) {
     if (!visibleIdSet.has(n.id)) {
       aclFilteredCount++;
-      excludedNodes.push({
-        id: n.id,
-        kind: n.kind,
-        resourceKey: n.resourceKey,
-        version: n.version,
-        reason: "acl_filtered",
-        tokensSaved: n.tokens,
-      });
+      // Never push ACL-hidden nodes into excludedNodes (would leak node.id / resourceKey).
       continue;
     }
 
