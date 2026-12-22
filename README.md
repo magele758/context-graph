@@ -127,7 +127,7 @@ Limits to know before relying on it:
 - `viewerScopes` is declared by the caller. It is a view filter, not authentication.
 - Node expansion (MCP and HTTP) and the HTTP graph snapshot / node list apply ACLs only when `viewerScopes` is passed. Mermaid export and `GET /v1/graphs/:id/edges` do **not** apply ACLs.
 - Merge detects conflicts only for forked nodes edited in place. A new child node with the same `resourceKey` supersedes the parent head, even if the parent changed after the fork (authority guard still applies).
-- Pass UTC timestamps (`...Z`) to the SDK and HTTP write and timeline APIs: the timeline compares them as strings. The MCP tools normalise them for you.
+- Timeline queries compare timestamps as parsed instants, so equivalent offsets match. HTTP and MCP still canonicalise accepted timestamps to UTC.
 
 ---
 
@@ -185,7 +185,7 @@ Default address: `http://127.0.0.1:52341` (override via `PORT`, `HOST`, `DATA_PA
 | `GET /health` | Health check (`{ ok: true, service: "context-graph", version: "0.1.0", graphsCount, ... }`) |
 | `POST /v1/graphs` | Create a new Context Graph (`{ id?, name, description?, defaultBudget? }`) |
 | `GET /v1/graphs` | List all persisted Context Graphs |
-| `GET /v1/graphs/:id` | Retrieve full graph metadata, stats, nodes, and edges (`?viewerScopes=a,b` hides restricted nodes and their edges) |
+| `GET /v1/graphs/:id` | Retrieve full graph metadata, stats, nodes, and edges (`?viewerScopes=a,b` hides restricted nodes and their edges, and recomputes stats from the visible subgraph) |
 | `POST /v1/graphs/:id/nodes` | Add a node (auto-versions & links `supersedes` on matching `resourceKey`) |
 | `PATCH /v1/graphs/:id/nodes/:nodeId` | Update node status (`active` / `superseded` / `retracted`), tier, or salience |
 | `POST /v1/graphs/:id/edges` | Link nodes (`depends_on`, `supersedes`, `summarizes`, `elaborates`, `scoped_to`, `conflicts_with`); rejects cycles (`400`) |

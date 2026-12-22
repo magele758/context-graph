@@ -181,6 +181,35 @@ describe("Context Graph v0.3 GraphStore", () => {
     store.close();
   });
 
+  it("compares timeline asOf timestamps as parsed instants across offsets and naive forms", () => {
+    const store = new GraphStore(":memory:");
+    const graph = store.createGraph({ name: "timeline-instant-compare" });
+    const node = store.addNode(graph.id, {
+      id: "utc-midnight",
+      kind: "fact",
+      resourceKey: "pricing:offset",
+      validFrom: "2024-01-01T00:00:00.000Z",
+      content: "Canonical Z validFrom.",
+    });
+    assert.equal(store.getNode(graph.id, node.id).validFrom, "2024-01-01T00:00:00.000Z");
+
+    const idsFor = (asOfValidTime: string) =>
+      store
+        .queryTimeline(graph.id, { resourceKey: "pricing:offset", asOfValidTime })
+        .map((entry) => entry.id);
+
+    const canonical = idsFor("2024-01-01T00:00:00.000Z");
+    assert.deepEqual(canonical, [node.id]);
+    assert.deepEqual(idsFor("2024-01-01T08:00:00+08:00"), canonical);
+    assert.deepEqual(idsFor("2024-01-01"), canonical);
+    assert.deepEqual(idsFor("2024-01-01T00:00:00"), canonical);
+
+    assert.deepEqual(idsFor("2023-12-31T23:59:59.999Z"), []);
+    assert.deepEqual(idsFor("2024-01-01T07:59:59.999+08:00"), []);
+    assert.deepEqual(idsFor("2024-01-01T00:00:00.001Z"), [node.id]);
+    store.close();
+  });
+
   it("enforces ACL visibility with public, wildcard, and intersecting scopes", () => {
     assert.equal(isNodeVisibleToScopes({ aclScopes: [] }, []), true);
     assert.equal(isNodeVisibleToScopes({ aclScopes: ["team:core"] }, undefined), true);

@@ -18,6 +18,7 @@ import {
   type AddEdgeInput,
   type AddNodeInput,
   type CreateGraphInput,
+  type EvidenceRef,
   type GraphNode,
   type IngestTurnInput,
   type KnowledgeBundleOptions,
@@ -373,17 +374,70 @@ function invalid(message: string): ContextGraphError {
   return new ContextGraphError(message, "VALIDATION_ERROR", 400);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function requireNonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw invalid(`'${field}' must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function optionalNonEmptyString(field: string, value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  return requireNonEmptyString(value, field);
+}
+
 function optionalString(field: string, value: unknown): string | undefined {
   if (value !== undefined && typeof value !== "string") throw invalid(`'${field}' must be a string`);
   return value;
 }
 
-/** GraphStore.queryTimeline compares timestamps as strings, so store and query in UTC. */
+function validateEvidenceRefs(raw: unknown): EvidenceRef[] {
+  if (!Array.isArray(raw)) {
+    throw invalid("'evidenceRefs' must be an array");
+  }
+  const refs: EvidenceRef[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) {
+      throw invalid("Each evidenceRefs item must be an object");
+    }
+    if (typeof item.kind !== "string" || !(EVIDENCE_REF_KINDS as readonly string[]).includes(item.kind)) {
+      throw invalid(`Invalid evidenceRefs.kind '${String(item.kind)}'`);
+    }
+    const parsed: EvidenceRef = {
+      kind: item.kind as EvidenceRef["kind"],
+      ref: requireNonEmptyString(item.ref, "evidenceRefs.ref"),
+    };
+    if (item.digest !== undefined) {
+      if (typeof item.digest !== "string") throw invalid("'evidenceRefs.digest' must be a string");
+      parsed.digest = item.digest;
+    }
+    if (item.label !== undefined) {
+      if (typeof item.label !== "string") throw invalid("'evidenceRefs.label' must be a string");
+      parsed.label = item.label;
+    }
+    refs.push(parsed);
+  }
+  return refs;
+}
+
+const NAIVE_ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
+
+/** Persist and query timestamps in UTC so equivalent offsets compare as the same instant. */
 function canonicalTimestamp(field: string, value: unknown): string | undefined {
   if (value === undefined) return undefined;
   try {
     const { asOfValidTime } = validateCompileOptions({ asOfValidTime: value });
-    return new Date(asOfValidTime!.replace(" ", "T")).toISOString();
+    const trimmed = asOfValidTime!;
+    const normalized = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
+    const instant = NAIVE_ISO_DATETIME_RE.test(normalized)
+      ? new Date(`${normalized}Z`)
+      : new Date(normalized);
+    return instant.toISOString();
   } catch {
     throw invalid(`'${field}' must be an ISO date, or datetime with timezone`);
   }
@@ -403,22 +457,26 @@ function toAddNodeInput(args: Record<string, unknown>): AddNodeInput {
   if (aclScopes !== undefined && !(Array.isArray(aclScopes) && aclScopes.every(isText))) {
     throw invalid("'aclScopes' must be an array of non-empty strings");
   }
+  const parsedEvidenceRefs = evidenceRefs !== undefined ? validateEvidenceRefs(evidenceRefs) : undefined;
   if (
-    evidenceRefs !== undefined &&
-    !(
-      Array.isArray(evidenceRefs) &&
-      evidenceRefs.every((e) => EVIDENCE_REF_KINDS.includes(e?.kind) && isText(e.ref))
-    )
+    expectedVersion !== undefined &&
+    (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) || expectedVersion < 1)
   ) {
-    throw invalid(`'evidenceRefs' items need a 'ref' and a 'kind' of: ${EVIDENCE_REF_KINDS.join(", ")}`);
+    throw invalid("'expectedVersion' must be an integer >= 1");
   }
-  if (expectedVersion !== undefined && !Number.isInteger(expectedVersion)) {
-    throw invalid("'expectedVersion' must be an integer");
+  if (args.authorId !== undefined && args.authorId !== null && typeof args.authorId !== "string") {
+    throw invalid("'authorId' must be a string or null");
   }
-  optionalString("authorId", args.authorId ?? undefined);
-  optionalString("expectedParentNodeId", args.expectedParentNodeId);
+  const expectedParentNodeId =
+    args.expectedParentNodeId === undefined
+      ? undefined
+      : requireNonEmptyString(args.expectedParentNodeId, "expectedParentNodeId");
+  const id = args.id === undefined ? undefined : requireNonEmptyString(args.id, "id");
   return {
     ...args,
+    ...(id !== undefined ? { id } : {}),
+    ...(expectedParentNodeId !== undefined ? { expectedParentNodeId } : {}),
+    ...(parsedEvidenceRefs !== undefined ? { evidenceRefs: parsedEvidenceRefs } : {}),
     validFrom: canonicalTimestamp("validFrom", args.validFrom),
     validTo: args.validTo === null ? null : canonicalTimestamp("validTo", args.validTo),
   } as unknown as AddNodeInput;
@@ -537,7 +595,10 @@ export class ContextGraphMcpSession {
       if (req.method === "tools/call") {
         if (isNotification) return null;
         const params = req.params ?? {};
-        const toolName = String(params.name ?? "");
+        if (typeof params.name !== "string") {
+          throw invalid("'name' must be a string");
+        }
+        const toolName = params.name;
         const args = (params.arguments ?? {}) as Record<string, unknown>;
         const toolOutput = this.invokeTool(toolName, args);
         return {
@@ -590,29 +651,33 @@ export class ContextGraphMcpSession {
   private invokeTool(name: string, args: Record<string, unknown>): unknown {
     switch (name) {
       case "cg_create_graph": {
-        const graph = this.store.createGraph(args as unknown as CreateGraphInput);
+        const input = { ...args } as Record<string, unknown>;
+        if (input.id !== undefined) input.id = requireNonEmptyString(input.id, "id");
+        const graph = this.store.createGraph(input as unknown as CreateGraphInput);
         return { ok: true, graph };
       }
       case "cg_add_node": {
-        const graphId = String(args.graphId ?? "");
+        const graphId = requireNonEmptyString(args.graphId, "graphId");
         const { graphId: _ignored, ...rest } = args;
         const node = this.store.addNode(graphId, toAddNodeInput(rest));
         return { ok: true, node };
       }
       case "cg_link_nodes": {
-        const graphId = String(args.graphId ?? "");
+        const graphId = requireNonEmptyString(args.graphId, "graphId");
+        const sourceId = requireNonEmptyString(args.sourceId, "sourceId");
+        const targetId = requireNonEmptyString(args.targetId, "targetId");
         const { graphId: _ignored, ...rest } = args;
-        const edge = this.store.addEdge(graphId, rest as unknown as AddEdgeInput);
+        const edge = this.store.addEdge(graphId, { ...rest, sourceId, targetId } as unknown as AddEdgeInput);
         return { ok: true, edge };
       }
       case "cg_ingest_turn": {
-        const graphId = String(args.graphId ?? "");
+        const graphId = requireNonEmptyString(args.graphId, "graphId");
         const { graphId: _ignored, ...rest } = args;
         const res = this.store.ingestTurn(graphId, rest as unknown as IngestTurnInput);
         return { ok: true, ...res };
       }
       case "cg_ingest_artifacts": {
-        const graphId = String(args.graphId ?? "");
+        const graphId = requireNonEmptyString(args.graphId, "graphId");
         const events = validateToolEvents(args.events);
         const ingestOpts = validateIngestArtifactsOptions(args);
         const validatedCompileOpts =
@@ -671,32 +736,24 @@ export class ContextGraphMcpSession {
         };
       }
       case "cg_compile_context": {
-        const graphId = String(args.graphId ?? "");
+        const graphId = requireNonEmptyString(args.graphId, "graphId");
         const { graphId: _ignored, ...rest } = args;
         const validatedOpts = validateCompileOptions(rest);
         const res = compileContext(this.store, {
           ...validatedOpts,
           graphId,
         });
-        return {
-          ok: true,
-          graphId: res.graphId,
-          kvCache: res.kvCache,
-          diagnostics: res.diagnostics,
-          conflicts: res.conflicts,
-          messages: res.messages,
-          promptText: res.promptText,
-        };
+        return { ok: true, ...res };
       }
       case "cg_export_mermaid": {
-        const graphId = String(args.graphId ?? "");
+        const graphId = requireNonEmptyString(args.graphId, "graphId");
         const includeInactive = args.includeInactive !== false;
         const mermaid = this.store.toMermaid(graphId, { includeInactive });
         return { ok: true, graphId, mermaid };
       }
       case "cg_expand_node": {
-        const graphId = String(args.graphId ?? "");
-        const nodeId = String(args.nodeId ?? "");
+        const graphId = requireNonEmptyString(args.graphId, "graphId");
+        const nodeId = requireNonEmptyString(args.nodeId, "nodeId");
         const viewerScopes = viewerScopesArg(args.viewerScopes);
         if (viewerScopes && !isNodeVisibleToScopes(this.store.getNode(graphId, nodeId), viewerScopes)) {
           // Same answer as a missing node, so hidden IDs are not confirmed.
@@ -705,9 +762,9 @@ export class ContextGraphMcpSession {
         return this.store.expandNode(graphId, nodeId);
       }
       case "cg_resolve_conflict": {
-        const res = this.store.resolveConflict(String(args.graphId ?? ""), {
-          winnerNodeId: String(args.winnerNodeId ?? ""),
-          loserNodeId: String(args.loserNodeId ?? ""),
+        const res = this.store.resolveConflict(requireNonEmptyString(args.graphId, "graphId"), {
+          winnerNodeId: requireNonEmptyString(args.winnerNodeId, "winnerNodeId"),
+          loserNodeId: requireNonEmptyString(args.loserNodeId, "loserNodeId"),
         });
         return {
           ok: true,
@@ -718,8 +775,8 @@ export class ContextGraphMcpSession {
       }
       case "cg_fork_graph": {
         // Pick fields explicitly: ForkGraphInput.graphId means the *child* id.
-        const res = this.store.forkGraph(String(args.graphId ?? ""), {
-          id: optionalString("childGraphId", args.childGraphId),
+        const res = this.store.forkGraph(requireNonEmptyString(args.graphId, "graphId"), {
+          id: optionalNonEmptyString("childGraphId", args.childGraphId),
           name: optionalString("name", args.name),
           description: optionalString("description", args.description),
           scope: optionalString("scope", args.scope),
@@ -728,8 +785,8 @@ export class ContextGraphMcpSession {
         return { ok: true, graph: res.graph, nodeIdMap: res.nodeIdMap, copiedNodeIds: res.copiedNodeIds };
       }
       case "cg_merge_graph": {
-        const res = this.store.mergeGraph(String(args.graphId ?? ""), {
-          sourceGraphId: String(args.sourceGraphId ?? ""),
+        const res = this.store.mergeGraph(requireNonEmptyString(args.graphId, "graphId"), {
+          sourceGraphId: requireNonEmptyString(args.sourceGraphId, "sourceGraphId"),
           viewerScopes: viewerScopesArg(args.viewerScopes),
         });
         return {
@@ -742,9 +799,9 @@ export class ContextGraphMcpSession {
         };
       }
       case "cg_query_timeline": {
-        const graphId = String(args.graphId ?? "");
+        const graphId = requireNonEmptyString(args.graphId, "graphId");
         const entries = this.store.queryTimeline(graphId, {
-          resourceKey: optionalString("resourceKey", args.resourceKey),
+          resourceKey: optionalNonEmptyString("resourceKey", args.resourceKey),
           viewerScopes: viewerScopesArg(args.viewerScopes),
           asOfValidTime: canonicalTimestamp("asOfValidTime", args.asOfValidTime),
           asOfRecordedTime: canonicalTimestamp("asOfRecordedTime", args.asOfRecordedTime),
@@ -761,7 +818,7 @@ export class ContextGraphMcpSession {
         }
         // `summary` duplicates `markdown`; drop it to save tokens.
         const { summary: _summary, ...bundle } = this.store.exportKnowledgeBundle(
-          String(args.graphId ?? ""),
+          requireNonEmptyString(args.graphId, "graphId"),
           {
             viewerScopes: viewerScopesArg(args.viewerScopes),
             kinds: kinds as KnowledgeBundleOptions["kinds"],

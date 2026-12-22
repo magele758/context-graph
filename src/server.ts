@@ -23,7 +23,9 @@ import {
   type CreateGraphInput,
   type EvidenceRef,
   type ForkGraphInput,
+  type GraphEdge,
   type GraphNode,
+  type GraphStats,
   type IngestTurnInput,
   type KnowledgeBundleOptions,
   type MergeGraphInput,
@@ -281,11 +283,29 @@ function parseViewerScopesQuery(params: URLSearchParams): string[] | undefined {
   return scopes;
 }
 
+const NAIVE_ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
+
+/** Canonicalize validated ISO timestamps to UTC, treating naive datetimes as UTC. */
+function canonicalizeIsoTimestamp(trimmed: string, field: string): string {
+  try {
+    const normalized = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
+    const instant = NAIVE_ISO_DATETIME_RE.test(normalized)
+      ? new Date(`${normalized}Z`)
+      : new Date(normalized);
+    return instant.toISOString();
+  } catch {
+    validationError(`'${field}' must be a valid ISO timestamp string`);
+  }
+}
+
 function parseOptionalIsoQuery(params: URLSearchParams, field: "asOfValidTime" | "asOfRecordedTime"): string | undefined {
   if (!params.has(field)) return undefined;
   const raw = params.get(field) ?? "";
   const validated = validateCompileOptions({ [field]: raw });
-  return validated[field];
+  const trimmed = validated[field];
+  if (trimmed === undefined) return undefined;
+  return canonicalizeIsoTimestamp(trimmed, field);
 }
 
 function parseTimelineQuery(params: URLSearchParams): TimelineQueryOptions {
@@ -313,8 +333,12 @@ function parseTimelineBody(body: Record<string, unknown>): TimelineQueryOptions 
     opts.resourceKey = requireNonEmptyString(body.resourceKey, "resourceKey");
   }
   if (compiled.viewerScopes !== undefined) opts.viewerScopes = compiled.viewerScopes;
-  if (compiled.asOfValidTime !== undefined) opts.asOfValidTime = compiled.asOfValidTime;
-  if (compiled.asOfRecordedTime !== undefined) opts.asOfRecordedTime = compiled.asOfRecordedTime;
+  if (compiled.asOfValidTime !== undefined) {
+    opts.asOfValidTime = canonicalizeIsoTimestamp(compiled.asOfValidTime, "asOfValidTime");
+  }
+  if (compiled.asOfRecordedTime !== undefined) {
+    opts.asOfRecordedTime = canonicalizeIsoTimestamp(compiled.asOfRecordedTime, "asOfRecordedTime");
+  }
   return opts;
 }
 
@@ -474,10 +498,12 @@ function validateAddNodeV03Fields(body: Record<string, unknown>): void {
     validationError(`Invalid onConflict '${String(body.onConflict)}'`);
   }
   if (body.validFrom !== undefined) {
-    validateCompileOptions({ asOfValidTime: body.validFrom });
+    const { asOfValidTime } = validateCompileOptions({ asOfValidTime: body.validFrom });
+    body.validFrom = canonicalizeIsoTimestamp(asOfValidTime!, "validFrom");
   }
   if (body.validTo !== undefined && body.validTo !== null) {
-    validateCompileOptions({ asOfValidTime: body.validTo });
+    const { asOfValidTime } = validateCompileOptions({ asOfValidTime: body.validTo });
+    body.validTo = canonicalizeIsoTimestamp(asOfValidTime!, "validTo");
   }
   if (body.evidenceRefs !== undefined) {
     validateEvidenceRefs(body.evidenceRefs);
@@ -487,6 +513,45 @@ function validateAddNodeV03Fields(body: Record<string, unknown>): void {
 function filterNodesByViewerScopes(nodes: GraphNode[], viewerScopes: string[] | undefined): GraphNode[] {
   if (viewerScopes === undefined) return nodes;
   return nodes.filter((node) => isNodeVisibleToScopes(node, viewerScopes));
+}
+
+function computeGraphStats(nodes: GraphNode[], edges: GraphEdge[]): GraphStats {
+  let activeNodes = 0;
+  let supersededNodes = 0;
+  let retractedNodes = 0;
+  let zone1ActiveNodes = 0;
+  let zone2ActiveNodes = 0;
+  let totalRawTokens = 0;
+  let activeFullTokens = 0;
+
+  for (const n of nodes) {
+    totalRawTokens += n.tokens;
+    if (n.status === "active") {
+      activeNodes++;
+      activeFullTokens += n.tokens;
+      if (n.tier === "pinned_prefix" || n.tier === "stable_frame") {
+        zone1ActiveNodes++;
+      } else {
+        zone2ActiveNodes++;
+      }
+    } else if (n.status === "superseded") {
+      supersededNodes++;
+    } else {
+      retractedNodes++;
+    }
+  }
+
+  return {
+    totalNodes: nodes.length,
+    activeNodes,
+    supersededNodes,
+    retractedNodes,
+    totalEdges: edges.length,
+    zone1ActiveNodes,
+    zone2ActiveNodes,
+    totalRawTokens,
+    activeFullTokens,
+  };
 }
 
 export function createContextGraphServer(
@@ -693,7 +758,12 @@ export function createContextGraphServer(
             const edges = snapshot.edges.filter(
               (edge) => visibleIds.has(edge.sourceId) && visibleIds.has(edge.targetId),
             );
-            sendJson(res, 200, { ok: true, graph: snapshot.graph, stats: snapshot.stats, nodes, edges }, origin);
+            sendJson(
+              res,
+              200,
+              { ok: true, graph: snapshot.graph, stats: computeGraphStats(nodes, edges), nodes, edges },
+              origin,
+            );
             return;
           }
           sendJson(res, 200, { ok: true, ...snapshot }, origin);

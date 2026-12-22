@@ -134,6 +134,83 @@ describe("v0.3 cg_add_node", () => {
     }
     assert.equal(store.getStats("g").totalNodes, 0);
   });
+
+  itWithGraph("rejects malformed evidenceRefs instead of coercing them", () => {
+    for (const evidenceRefs of [
+      [{ kind: "file", ref: "" }],
+      [{ kind: "file", ref: "   " }],
+      [null],
+      ["src/a.ts"],
+      [1],
+      [[{ kind: "file", ref: "src/a.ts" }]],
+      [{ kind: "file", ref: 1 }],
+      [{ kind: "file", ref: "src/a.ts", digest: 1 }],
+      [{ kind: "file", ref: "src/a.ts", label: true }],
+      "src/a.ts",
+    ]) {
+      assertInvalid("cg_add_node", { kind: "fact", content: "x", evidenceRefs });
+    }
+    const node = add({
+      id: "trimmed",
+      content: "ok",
+      evidenceRefs: [{ kind: "file", ref: "  src/a.ts  ", digest: "abc", label: "auth" }],
+    });
+    assert.deepEqual(node.evidenceRefs, [{ kind: "file", ref: "src/a.ts", digest: "abc", label: "auth" }]);
+    assert.equal(store.getStats("g").totalNodes, 1);
+  });
+
+  itWithGraph("rejects expectedVersion below 1 or non-integers", () => {
+    add({ id: "v1", resourceKey: "k", content: "one" });
+    for (const expectedVersion of [0, -1, 1.5, "1"]) {
+      assertInvalid("cg_add_node", {
+        kind: "fact", resourceKey: "k", content: "two", expectedVersion,
+      });
+    }
+    add({ id: "v2", resourceKey: "k", content: "two", expectedVersion: 99 });
+    assert.equal(store.getNode("g", "v1").status, "active");
+    assert.equal(store.listEdges("g", { kind: "conflicts_with" }).length, 1);
+  });
+
+  itWithGraph("rejects blank or numeric expectedParentNodeId", () => {
+    add({ id: "v1", resourceKey: "k", content: "one" });
+    for (const expectedParentNodeId of ["", "   ", 1]) {
+      assertInvalid("cg_add_node", {
+        kind: "fact", resourceKey: "k", content: "two", expectedParentNodeId,
+      });
+    }
+    assert.equal(store.getStats("g").totalNodes, 1);
+  });
+});
+
+describe("v0.3 MCP identifier validation", () => {
+  itWithGraph("rejects numeric or blank identifiers without coercing them", () => {
+    add({ id: "v1", content: "one" });
+    for (const graphId of [123, "", "   "]) {
+      const out = call("cg_add_node", { graphId, kind: "fact", content: "x" });
+      assert.equal(out.code, "VALIDATION_ERROR", JSON.stringify({ graphId }));
+    }
+    assertInvalid("cg_expand_node", { nodeId: 123 });
+    assertInvalid("cg_expand_node", { nodeId: "" });
+    assertInvalid("cg_expand_node", { nodeId: "  " });
+    assertInvalid("cg_link_nodes", { sourceId: 123, targetId: "v1", kind: "depends_on" });
+    assertInvalid("cg_link_nodes", { sourceId: "v1", targetId: "  ", kind: "depends_on" });
+    assertInvalid("cg_resolve_conflict", { winnerNodeId: 123, loserNodeId: "v1" });
+    assertInvalid("cg_resolve_conflict", { winnerNodeId: "v1", loserNodeId: "" });
+    assertInvalid("cg_merge_graph", { sourceGraphId: 123 });
+    assertInvalid("cg_merge_graph", { sourceGraphId: "  " });
+    assertInvalid("cg_add_node", { id: 123, kind: "fact", content: "x" });
+    assertInvalid("cg_add_node", { id: "  ", kind: "fact", content: "x" });
+    assertInvalid("cg_fork_graph", { childGraphId: 123 });
+    assertInvalid("cg_fork_graph", { childGraphId: "" });
+    assertInvalid("cg_query_timeline", { resourceKey: "  " });
+    const created = call("cg_create_graph", { id: 123, name: "n" });
+    assert.equal(created.code, "VALIDATION_ERROR");
+    const numericName = rpc("tools/call", { name: 123, arguments: { graphId: "g" } });
+    const numericOut = JSON.parse(numericName.result.content[0].text);
+    assert.equal(numericName.result.isError, true);
+    assert.equal(numericOut.code, "VALIDATION_ERROR");
+    assert.equal(store.getStats("g").totalNodes, 1);
+  });
 });
 
 describe("v0.3 reads", () => {
@@ -150,6 +227,33 @@ describe("v0.3 reads", () => {
     const past = call("cg_compile_context", { graphId: "g", asOfValidTime: "2020-06-01T00:00:00Z" });
     assert.match(past.promptText, /OLD-MARK/);
     assert.ok(!past.promptText.includes("PUBLIC-MARK"));
+  });
+
+  itWithGraph("returns the complete CompileResult from cg_compile_context", () => {
+    add({ content: "hello" });
+    const out = call("cg_compile_context", { graphId: "g", focusQuery: "hello", maxTokens: 512 });
+    assert.equal(out.ok, true);
+    for (const key of [
+      "focusQuery", "activeScope", "maxTokens", "messages", "promptText",
+      "agentLoopMessages", "tokenIds", "zone1Nodes", "zone2Nodes", "excludedNodes",
+      "conflicts", "kvCache", "diagnostics", "graphId",
+    ]) {
+      assert.ok(key in out, key);
+    }
+    assert.equal(out.graphId, "g");
+    assert.equal(out.focusQuery, "hello");
+    assert.equal(typeof out.activeScope, "string");
+    assert.equal(typeof out.maxTokens, "number");
+    assert.ok(Array.isArray(out.messages));
+    assert.ok(Array.isArray(out.agentLoopMessages));
+    assert.ok(Array.isArray(out.tokenIds));
+    assert.ok(Array.isArray(out.zone1Nodes));
+    assert.ok(Array.isArray(out.zone2Nodes));
+    assert.ok(Array.isArray(out.excludedNodes));
+    assert.ok(Array.isArray(out.conflicts));
+    assert.equal(typeof out.promptText, "string");
+    assert.equal(typeof out.kvCache, "object");
+    assert.equal(typeof out.diagnostics, "object");
   });
 
   itWithGraph("hides ACL nodes from cg_expand_node like missing ones", () => {

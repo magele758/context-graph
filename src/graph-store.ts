@@ -236,6 +236,27 @@ function scopeMatchesHint(node: GraphNode, scopeHint: string): boolean {
   return false;
 }
 
+const NAIVE_ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
+
+function parseTimestampMs(value: string): number {
+  const trimmed = value.trim();
+  const normalized = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
+  if (NAIVE_ISO_DATETIME_RE.test(normalized)) {
+    return Date.parse(`${normalized}Z`);
+  }
+  return Date.parse(normalized);
+}
+
+function compareTimestamps(a: string, b: string): number {
+  const msA = parseTimestampMs(a);
+  const msB = parseTimestampMs(b);
+  if (Number.isFinite(msA) && Number.isFinite(msB)) {
+    return msA - msB;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function clampSalience(v: number): number {
   if (!Number.isFinite(v)) return 0.5;
   return Math.max(0, Math.min(1, v));
@@ -1955,13 +1976,22 @@ export class GraphStore {
     const nodes = this.listNodes(graphId).filter((node) => {
       if (opts.resourceKey !== undefined && node.resourceKey !== opts.resourceKey) return false;
       if (!isNodeVisibleToScopes(node, opts.viewerScopes)) return false;
-      if (opts.asOfValidTime !== undefined &&
-          !(node.validFrom <= opts.asOfValidTime && (node.validTo === null || node.validTo > opts.asOfValidTime))) return false;
-      if (opts.asOfRecordedTime !== undefined &&
-          !(node.recordedAt <= opts.asOfRecordedTime && (node.invalidatedAt === null || node.invalidatedAt > opts.asOfRecordedTime))) return false;
+      if (opts.asOfValidTime !== undefined) {
+        const startsBy = compareTimestamps(node.validFrom, opts.asOfValidTime) <= 0;
+        const endsAfter =
+          node.validTo === null || compareTimestamps(node.validTo, opts.asOfValidTime) > 0;
+        if (!startsBy || !endsAfter) return false;
+      }
+      if (opts.asOfRecordedTime !== undefined) {
+        const recordedBy = compareTimestamps(node.recordedAt, opts.asOfRecordedTime) <= 0;
+        const invalidatedAfter =
+          node.invalidatedAt === null ||
+          compareTimestamps(node.invalidatedAt, opts.asOfRecordedTime) > 0;
+        if (!recordedBy || !invalidatedAfter) return false;
+      }
       return true;
     });
-    return nodes.sort((a, b) => a.validFrom.localeCompare(b.validFrom) || a.recordedAt.localeCompare(b.recordedAt) || a.seq - b.seq);
+    return nodes.sort((a, b) => compareTimestamps(a.validFrom, b.validFrom) || compareTimestamps(a.recordedAt, b.recordedAt) || a.seq - b.seq);
   }
 
   forkGraph(parentGraphId: string, input: ForkGraphInput = {}): ForkGraphResult {

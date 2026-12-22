@@ -132,6 +132,113 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     );
   });
 
+  it("recomputes snapshot stats from ACL-visible nodes and edges", async () => {
+    await createGraph("http_v03_acl_stats");
+    const pubA = await addNode("http_v03_acl_stats", {
+      id: "pub_a",
+      kind: "fact",
+      content: "PUBLIC_A",
+      aclScopes: [],
+    });
+    const pubB = await addNode("http_v03_acl_stats", {
+      id: "pub_b",
+      kind: "fact",
+      content: "PUBLIC_B",
+      aclScopes: [],
+    });
+    await addNode("http_v03_acl_stats", {
+      id: "secret",
+      kind: "fact",
+      content: "SECRET_FACT_WITH_MORE_TOKENS",
+      aclScopes: ["team:secret"],
+    });
+
+    const publicEdge = await fetch(`${baseUrl}/v1/graphs/http_v03_acl_stats/edges`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ sourceId: "pub_a", targetId: "pub_b", kind: "depends_on" }),
+    });
+    assert.equal(publicEdge.status, 201);
+    const secretEdge = await fetch(`${baseUrl}/v1/graphs/http_v03_acl_stats/edges`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ sourceId: "pub_a", targetId: "secret", kind: "depends_on" }),
+    });
+    assert.equal(secretEdge.status, 201);
+
+    const unrestricted = await readJson(await fetch(`${baseUrl}/v1/graphs/http_v03_acl_stats`));
+    const unrestrictedStats = unrestricted.stats as Json;
+    const scoped = await readJson(
+      await fetch(`${baseUrl}/v1/graphs/http_v03_acl_stats?viewerScopes=`),
+    );
+    const scopedStats = scoped.stats as Json;
+    const visibleNodes = scoped.nodes as Json[];
+    const visibleEdges = scoped.edges as Json[];
+    const visibleTokens = visibleNodes.reduce((sum, node) => sum + Number(node.tokens), 0);
+
+    assert.deepEqual(
+      visibleNodes.map((node) => node.id).sort(),
+      ["pub_a", "pub_b"],
+    );
+    assert.equal(visibleEdges.length, 1);
+    assert.equal(scopedStats.totalNodes, visibleNodes.length);
+    assert.equal(scopedStats.totalEdges, visibleEdges.length);
+    assert.equal(scopedStats.totalRawTokens, visibleTokens);
+    assert.equal(scopedStats.activeFullTokens, visibleTokens);
+    assert.ok(Number(scopedStats.totalNodes) < Number(unrestrictedStats.totalNodes));
+    assert.ok(Number(scopedStats.totalEdges) < Number(unrestrictedStats.totalEdges));
+    assert.ok(Number(scopedStats.totalRawTokens) < Number(unrestrictedStats.totalRawTokens));
+    assert.equal(Number((pubA.node as Json).tokens) + Number((pubB.node as Json).tokens), visibleTokens);
+  });
+
+  it("canonicalizes HTTP timeline timestamps with timezone offsets", async () => {
+    await createGraph("http_v03_timeline_offset");
+    const created = await addNode("http_v03_timeline_offset", {
+      id: "january",
+      kind: "fact",
+      resourceKey: "pricing:plan",
+      validFrom: "2024-01-01T00:00:00.000Z",
+      validTo: "2024-02-01T00:00:00.000Z",
+      content: "Plan costs ten dollars.",
+    });
+    assert.equal((created.node as Json).validFrom, "2024-01-01T00:00:00.000Z");
+
+    const canonicalGet = await readJson(
+      await fetch(
+        `${baseUrl}/v1/graphs/http_v03_timeline_offset/timeline?resourceKey=pricing:plan&asOfValidTime=2024-01-15T00:00:00.000Z`,
+      ),
+    );
+    const offsetGet = await readJson(
+      await fetch(
+        `${baseUrl}/v1/graphs/http_v03_timeline_offset/timeline?resourceKey=pricing:plan&asOfValidTime=${encodeURIComponent("2024-01-15T08:00:00+08:00")}`,
+      ),
+    );
+    const canonicalIds = (canonicalGet.entries as Json[]).map((entry) => entry.id);
+    const offsetGetIds = (offsetGet.entries as Json[]).map((entry) => entry.id);
+    assert.deepEqual(offsetGetIds, canonicalIds);
+    assert.ok(canonicalIds.includes("january"));
+
+    const offsetPost = await readJson(
+      await fetch(`${baseUrl}/v1/graphs/http_v03_timeline_offset/timeline`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          resourceKey: "pricing:plan",
+          asOfValidTime: "2024-01-15T08:00:00+08:00",
+        }),
+      }),
+    );
+    assert.deepEqual(
+      (offsetPost.entries as Json[]).map((entry) => entry.id),
+      canonicalIds,
+    );
+
+    const badOffset = await fetch(
+      `${baseUrl}/v1/graphs/http_v03_timeline_offset/timeline?asOfValidTime=not-a-timestamp`,
+    );
+    assert.equal(badOffset.status, 400);
+  });
+
   it("returns 409 CAS_CONFLICT details and supports fork_conflict plus authority guard", async () => {
     await createGraph("http_v03_cas");
     await addNode("http_v03_cas", {
