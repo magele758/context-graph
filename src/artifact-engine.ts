@@ -1263,7 +1263,9 @@ export function ingestToolArtifacts(
       store.getGraph(graphId);
     }
 
-    return ingestToolArtifactsInTx(store, graphId, events, opts);
+    return store.runWithScopedWrites({ viewerScopes: opts?.viewerScopes }, () =>
+      ingestToolArtifactsInTx(store, graphId, events, opts),
+    );
   });
 }
 
@@ -1279,7 +1281,9 @@ function ingestToolArtifactsInTx(
   const addNodeOpts = { viewerScopes };
   const existingNodes = store.listAllNodesRaw(graphId);
   const policy = store.getAclPolicy();
-  const existingById = new Map<string, GraphNode>();
+  const occupiedIds = new Set(existingNodes.map((node) => node.id));
+  const visibleNodes = existingNodes.filter((node) => isNodeVisibleToScopes(node, viewerScopes, policy));
+  const visibleIds = new Set(visibleNodes.map((node) => node.id));
   const activeByResourceKey = new Map<string, GraphNode[]>();
   const activeFileSubNodesByScope = new Map<string, Set<string>>();
   const activeFileErrorsByScope = new Map<string, Set<string>>();
@@ -1287,7 +1291,7 @@ function ingestToolArtifactsInTx(
   const editedFileScopeKeys = new Set<string>();
   const recentEditedFileNodeIds: string[] = [];
 
-  const maxExistingTurn = existingNodes.reduce((m, n) => Math.max(m, n.turn), 0);
+  const maxExistingTurn = visibleNodes.reduce((m, n) => Math.max(m, n.turn), 0);
 
   const registerActiveNode = (node: GraphNode) => {
     if (node.status !== "active") return;
@@ -1338,11 +1342,7 @@ function ingestToolArtifactsInTx(
     }
   };
 
-  for (const n of existingNodes) {
-    existingById.set(n.id, n);
-    // Keep hidden nodes in deduplication without borrowing their content or IDs for new artifacts.
-    if (isNodeVisibleToScopes(n, viewerScopes, policy)) registerActiveNode(n);
-  }
+  for (const node of visibleNodes) registerActiveNode(node);
 
   const defaultScope = opts?.scope?.trim() || "global";
   const defaultTurn =
@@ -1363,16 +1363,14 @@ function ingestToolArtifactsInTx(
   const supersededSet = new Set<string>();
   let skippedCount = 0;
 
-  const markNodeSupersededInCache = (oldId: string) => {
+  const recordSupersession = (oldId: string, successorId: string) => {
+    const current = store.getNodeRaw(graphId, oldId);
+    if (current.status !== "superseded" || current.supersededBy !== successorId) return;
     supersededSet.add(oldId);
-    const oldNode = existingById.get(oldId);
-    if (oldNode?.resourceKey) {
-      const list = activeByResourceKey.get(oldNode.resourceKey);
-      if (list) {
-        const filtered = list.filter((x) => x.id !== oldId);
-        if (filtered.length > 0) activeByResourceKey.set(oldNode.resourceKey, filtered);
-        else activeByResourceKey.delete(oldNode.resourceKey);
-      }
+    if (current.resourceKey) {
+      const remaining = (activeByResourceKey.get(current.resourceKey) ?? []).filter((node) => node.id !== oldId);
+      if (remaining.length > 0) activeByResourceKey.set(current.resourceKey, remaining);
+      else activeByResourceKey.delete(current.resourceKey);
     }
     const idx = recentEditedFileNodeIds.indexOf(oldId);
     if (idx >= 0) recentEditedFileNodeIds.splice(idx, 1);
@@ -1393,9 +1391,9 @@ function ingestToolArtifactsInTx(
         targetId,
         kind: "supersedes",
         metadata: { reason, fileScopeKey },
-      });
+      }, addNodeOpts);
       addedEdges.push(edge);
-      markNodeSupersededInCache(targetId);
+      recordSupersession(targetId, newNodeId);
     }
   };
 
@@ -1421,8 +1419,13 @@ function ingestToolArtifactsInTx(
       continue;
     }
 
-    const nodeId = buildDeterministicEventNodeId(graphId, c);
-    if (existingById.has(nodeId)) {
+    const eventId = buildDeterministicEventNodeId(graphId, c);
+    let nodeId = eventId;
+    // A hidden row can reserve an ID without counting as an ingested event in this view.
+    for (let collision = 1; occupiedIds.has(nodeId) && !visibleIds.has(nodeId); collision++) {
+      nodeId = deterministicId("art", `${eventId}:${collision}`);
+    }
+    if (visibleIds.has(nodeId)) {
       skippedCount++;
       continue;
     }
@@ -1434,8 +1437,14 @@ function ingestToolArtifactsInTx(
         : defaultTurn;
     const scope = effectiveEvent.scope?.trim() || defaultScope;
 
-    // Record prior active nodes sharing the exact resourceKey (store.addNode will auto-supersede them)
-    const priorSameKey = (activeByResourceKey.get(c.resourceKey) ?? []).map((n) => n.id);
+    const priorSameKey = activeByResourceKey.get(c.resourceKey) ?? [];
+    const recordAddedNode = (node: GraphNode) => {
+      for (const prior of priorSameKey) recordSupersession(prior.id, node.id);
+      occupiedIds.add(node.id);
+      visibleIds.add(node.id);
+      registerActiveNode(node);
+      addedNodes.push(node);
+    };
 
     if (c.family === "file" && c.fileScopeKey && c.fileOpKind && c.path) {
       const scopeKey = c.fileScopeKey;
@@ -1478,10 +1487,7 @@ function ingestToolArtifactsInTx(
           },
         }, addNodeOpts);
 
-        for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-        existingById.set(node.id, node);
-        registerActiveNode(node);
-        addedNodes.push(node);
+        recordAddedNode(node);
         continue;
       }
 
@@ -1489,16 +1495,13 @@ function ingestToolArtifactsInTx(
       //    and accumulates chained partial edits across rounds without wiping prior edits!
       if (c.fileOpKind === "partial_edit") {
         let priorPairs: EditReplacementPair[] = [];
-        if (priorSameKey.length > 0) {
-          const latestPriorId = priorSameKey[priorSameKey.length - 1]!;
-          const latestPriorNode = existingById.get(latestPriorId);
-          // Never copy edit history from an ACL-scoped node into a public artifact node.
-          if (latestPriorNode && latestPriorNode.aclScopes.length === 0) {
-            if (Array.isArray(latestPriorNode.metadata.editPairs)) {
-              priorPairs = normalizeStoredEditPairs(latestPriorNode.metadata.editPairs);
-            } else {
-              priorPairs = extractPairsFromDiffText(latestPriorNode.content);
-            }
+        const latestPriorNode = priorSameKey.at(-1);
+        // A public artifact can inherit edit history from public nodes.
+        if (latestPriorNode && latestPriorNode.aclScopes.length === 0) {
+          if (Array.isArray(latestPriorNode.metadata.editPairs)) {
+            priorPairs = normalizeStoredEditPairs(latestPriorNode.metadata.editPairs);
+          } else {
+            priorPairs = extractPairsFromDiffText(latestPriorNode.content);
           }
         }
         const incomingPairs =
@@ -1553,10 +1556,7 @@ function ingestToolArtifactsInTx(
           },
         }, addNodeOpts);
 
-        for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-        existingById.set(node.id, node);
-        registerActiveNode(node);
-        addedNodes.push(node);
+        recordAddedNode(node);
 
         // Successful edit resolves any active file_err on this scope
         const priorErrs = activeFileErrorsByScope.get(scopeKey);
@@ -1603,10 +1603,7 @@ function ingestToolArtifactsInTx(
           },
         }, addNodeOpts);
 
-        for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-        existingById.set(node.id, node);
-        registerActiveNode(node);
-        addedNodes.push(node);
+        recordAddedNode(node);
         continue;
       }
 
@@ -1664,8 +1661,7 @@ function ingestToolArtifactsInTx(
         },
       }, addNodeOpts);
 
-      for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-      existingById.set(node.id, node);
+      recordAddedNode(node);
 
       // Server-native cross-compaction cleanup: supersede any prior active #edit & #range=... sub-nodes
       const subNodes = activeFileSubNodesByScope.get(scopeKey);
@@ -1679,8 +1675,6 @@ function ingestToolArtifactsInTx(
         }
       }
 
-      registerActiveNode(node);
-      addedNodes.push(node);
       continue;
     }
 
@@ -1762,10 +1756,7 @@ function ingestToolArtifactsInTx(
         },
       }, addNodeOpts);
 
-      for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-      existingById.set(node.id, node);
-      registerActiveNode(node);
-      addedNodes.push(node);
+      recordAddedNode(node);
       continue;
     }
 
@@ -1799,10 +1790,7 @@ function ingestToolArtifactsInTx(
         },
       }, addNodeOpts);
 
-      for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-      existingById.set(node.id, node);
-      registerActiveNode(node);
-      addedNodes.push(node);
+      recordAddedNode(node);
     }
   }
 

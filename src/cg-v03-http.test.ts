@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { resolveAclPolicy } from "./acl.ts";
 import { GraphStore } from "./graph-store.ts";
 import { createContextGraphServer, type ContextGraphServerInstance } from "./server.ts";
-import type { AddNodeInput, ExpandNodeOptions, ListNodesFilter } from "./types.ts";
+import type { AddNodeInput, ExpandNodeOptions, IngestTurnInput, ListNodesFilter } from "./types.ts";
+import { deterministicId } from "./vector.ts";
 
 type Json = Record<string, unknown>;
 
@@ -520,6 +522,7 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
       201,
     );
     assert.equal((coreCas.node as Json).id, "core_doc_write");
+    assert.equal((coreCas.node as Json).version, 1);
     const coreSupersede = await expectJson(
       await writeJson(`${graphUrl}/nodes?viewerScopes=team:core`, {
         id: "core_doc_write_v2",
@@ -527,10 +530,14 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
         resourceKey: "shared:team_doc",
         aclScopes: ["team:core"],
         content: "Core team doc v2",
+        expectedParentNodeId: "core_doc_write",
+        expectedVersion: 1,
+        onConflict: "reject",
       }),
       201,
     );
     assert.equal((coreSupersede.node as Json).id, "core_doc_write_v2");
+    assert.equal((coreSupersede.node as Json).version, 2);
     assert.deepEqual(app.store.getNodeRaw(graphId, "secret_cas_head"), originalSecretHead);
     assert.equal(app.store.getNodeRaw(graphId, "core_doc_write").supersededBy, "core_doc_write_v2");
     assert.equal(
@@ -663,6 +670,71 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     } finally {
       await strictApp.close();
     }
+  });
+
+  it("keeps identical corrected text in separate ACL groups", async () => {
+    const graphId = "http_v03_identical_correction_acl";
+    const graphUrl = `${baseUrl}/v1/graphs/${graphId}`;
+    await createGraph(graphId);
+    for (const [id, aclScopes] of [["public", []], ["private", ["personal:private"]]] as const) {
+      await addNode(graphId, {
+        id,
+        aclScopes,
+        kind: "constraint",
+        content: "约束：负责人为 Iris。",
+        resourceKey: `owner:${id}`,
+      });
+    }
+    const result = await expectJson(await writeJson(`${graphUrl}/ingest?viewerScopes=personal:private`, {
+      userMessage: "把“负责人为 Iris”改为“负责人为 Noura”。",
+    }), 201);
+    const replacements = result.addedNodes as Json[];
+    assert.equal(replacements.length, 2);
+    const publicNode = replacements.find((node) => node.resourceKey === "owner:public")!;
+    const privateNode = replacements.find((node) => node.resourceKey === "owner:private")!;
+    assert.equal(publicNode.content, privateNode.content);
+    assert.match(String(publicNode.content), /Noura/);
+    assert.deepEqual(publicNode.aclScopes, []);
+    assert.deepEqual(privateNode.aclScopes, ["personal:private"]);
+    assert.deepEqual((publicNode.metadata as Json).supersededTargetIds, ["public"]);
+    assert.deepEqual((privateNode.metadata as Json).supersededTargetIds, ["private"]);
+    const visible = await expectJson(await fetch(`${graphUrl}/nodes`));
+    assert.deepEqual(nodeIds(visible.nodes), ["public", String(publicNode.id)].sort());
+  });
+
+  it("redacts a cached frozen revision whose predecessor is hidden", async () => {
+    const graphId = "http_v03_frozen_revision_acl";
+    const graphUrl = `${baseUrl}/v1/graphs/${graphId}`;
+    await createGraph(graphId);
+    await addNode(graphId, {
+      id: "private_frozen_predecessor",
+      kind: "constraint",
+      content: "Keep the draft in the restricted folder.",
+      aclScopes: ["team:other"],
+    });
+    const compileOpts = { maxTokens: 1200 };
+    await expectJson(await writeJson(`${graphUrl}/compile`, compileOpts));
+    await addNode(graphId, {
+      id: "public_frozen_revision",
+      kind: "constraint",
+      content: "Publish the approved copy.",
+    });
+    app.store.addEdge(graphId, {
+      sourceId: "public_frozen_revision", targetId: "private_frozen_predecessor", kind: "supersedes",
+    });
+    await expectJson(await writeJson(`${graphUrl}/compile`, compileOpts));
+    const frozen = app.store.getNodeRaw(graphId, "public_frozen_revision").frozenRender;
+    assert.match(String(frozen), /<revision of="private_frozen_predecessor"/);
+    for (const path of ["", "/nodes"]) {
+      const restricted = await expectJson(await fetch(`${graphUrl}${path}?viewerScopes=team:core`));
+      const [visible] = restricted.nodes as Json[];
+      assert.equal(visible?.id, "public_frozen_revision");
+      assert.equal(visible.frozenRender, null);
+      assert.ok(!JSON.stringify(restricted).includes("private_frozen_predecessor"));
+      const granted = await expectJson(await fetch(`${graphUrl}${path}?viewerScopes=team:other`));
+      assert.equal((granted.nodes as Json[]).find(({ id }) => id === visible.id)?.frozenRender, frozen);
+    }
+    assert.equal(app.store.getNodeRaw(graphId, "public_frozen_revision").frozenRender, frozen);
   });
 
   it("enforces query viewerScopes on POST /ingest-artifacts writes and full responses", async () => {
@@ -808,6 +880,50 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     assert.equal(JSON.stringify(addedPublicEdit).includes("SECRET_EDIT_PAYLOAD"), false);
     const publicOnlyNodes = await expectJson(await fetch(`${graphUrl}/nodes?viewerScopes=`));
     assert.equal(JSON.stringify(publicOnlyNodes).includes("SECRET_EDIT_PAYLOAD"), false);
+  });
+
+  it("isolates artifact turn and deduplication from hidden rows and keeps authority-guarded heads in a batch", async () => {
+    const graphId = "http_v03_artifact_batch_scope";
+    const url = `${baseUrl}/v1/graphs/${graphId}/ingest-artifacts?viewerScopes=team:core`;
+    await createGraph(graphId);
+    const hiddenId = deterministicId("art", `${graphId}|read-same|read_file|file:src/example.ts|ok`);
+    const hidden = app.store.addNode(graphId, {
+      id: hiddenId, kind: "artifact", resourceKey: "file:src/example.ts", turn: 99,
+      content: "Hidden artifact payload", aclScopes: ["team:secret"],
+    });
+    const pinned = app.store.addNode(graphId, {
+      id: "pinned_file", kind: "artifact", resourceKey: "file:src/example.ts", turn: 4,
+      content: "Verified file snapshot", authority: "human_pinned", aclScopes: ["team:core"],
+    }, { viewerScopes: ["team:core"] });
+    const payload = {
+      events: [
+        {
+          callId: "read-same", tool: "read_file", args: { path: "src/example.ts" },
+          ok: true, output: "export const EXAMPLE = 1;",
+        },
+        {
+          callId: "check", tool: "exec_command", args: { command: "npm test" },
+          ok: false, output: "Error: Example failed\n    at main (src/example.ts:1:1)",
+        },
+      ],
+    };
+    const first = (await expectJson(await writeJson(url, payload))).ingested as Json;
+    assert.equal(first.ingestedCount, 2);
+    assert.equal(first.skippedCount, 0);
+    assert.deepEqual(first.supersededNodeIds, []);
+    const [artifact, command] = first.addedNodes as Json[];
+    assert.equal(artifact?.turn, 4);
+    assert.equal(artifact?.version, 2);
+    assert.equal(command?.turn, 4);
+    assert.deepEqual(app.store.getNodeRaw(graphId, hidden.id), hidden);
+    assert.deepEqual(app.store.getNodeRaw(graphId, pinned.id), pinned);
+    const edges = app.store.listEdges(graphId, { viewerScopes: ["team:core"] });
+    assert.ok(edges.some((edge) =>
+      edge.sourceId === command?.id && edge.targetId === pinned.id && edge.kind === "depends_on",
+    ));
+    const replay = (await expectJson(await writeJson(url, payload))).ingested as Json;
+    assert.equal(replay.ingestedCount, 0);
+    assert.equal(replay.skippedCount, 2);
   });
 
   it("enforces ACL visibility before committing ingest links and retractions", async () => {
@@ -1003,6 +1119,90 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
       // Non-owned store stays usable after server.close(), then caller closes it.
       assert.equal(externalStore.hasGraph(graphId), true);
       externalStore.close();
+    }
+  });
+
+  it("enforces REST and Streamable HTTP MCP write scopes with a non-extensible legacy store", async () => {
+    class LegacyStore extends GraphStore {
+      override getAclPolicy() {
+        return resolveAclPolicy({ privateScopes: ["personal:private"], denyScopes: [], strictCodingAgentMode: false });
+      }
+
+      override addNode(graphId: string, input: AddNodeInput) {
+        return super.addNode(graphId, input);
+      }
+
+      override ingestTurn(graphId: string, input: IngestTurnInput) {
+        return super.ingestTurn(graphId, input);
+      }
+    }
+    const store = new LegacyStore(":memory:");
+    const graphId = "http_v03_legacy_scope";
+    store.createGraph({ id: graphId, name: graphId });
+    const privateNode = store.addNode(graphId, {
+      id: "private_owner", kind: "constraint", scope: "owner",
+      content: "目标：RESTRICTED_OWNER_DETAIL；约束：负责人为 Iris。",
+      aclScopes: ["personal:private"],
+    });
+    const hiddenHead = store.addNode(graphId, {
+      id: "team_head", kind: "fact", resourceKey: "team:record",
+      content: "Other team record", aclScopes: ["team:other"],
+    });
+    const publicNode = store.addNode(graphId, { id: "public", kind: "fact", content: "Public fact" });
+    Object.defineProperty(store, "getAclPolicy", { value: store.getAclPolicy });
+    Object.preventExtensions(store);
+
+    const strict = createContextGraphServer({ store, authToken: "", strictCodingAgentMode: true });
+    const { url } = await strict.start(0, "127.0.0.1");
+    const graphUrl = `${url}/v1/graphs/${graphId}`;
+    const mcpCall = async (name: string, arguments_: Json): Promise<Json> => {
+      const response = await writeJson(`${url}/mcp`, {
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name, arguments: { graphId, viewerScopes: ["*"], ...arguments_ } },
+      });
+      assert.equal(response.status, 200);
+      const result = (await readJson(response)).result as Json;
+      assert.ok(!JSON.stringify(result).includes("RESTRICTED_OWNER_DETAIL"));
+      return JSON.parse((result.content as Array<{ text: string }>)[0]!.text) as Json;
+    };
+    try {
+      assert.equal(strict.store.getAclPolicy().strictCodingAgentMode, true);
+      assert.deepEqual(nodeIds((await expectJson(await fetch(`${graphUrl}/nodes?viewerScopes=*`))).nodes), [
+        "public", "team_head",
+      ]);
+      await expectError(await fetch(`${graphUrl}/nodes/${privateNode.id}?viewerScopes=*`), "NOT_FOUND", { status: 404 });
+      const core = await expectJson(await writeJson(`${graphUrl}/nodes?viewerScopes=team:core`, {
+        kind: "fact", content: "Visible team record", resourceKey: "team:record",
+        expectedVersion: 77, onConflict: "reject",
+      }), 201);
+      assert.equal((core.node as Json).version, 1);
+      await expectError(
+        await writeJson(`${graphUrl}/ingest?viewerScopes=*`, { retractNodeIds: [privateNode.id] }),
+        "NOT_FOUND",
+        { status: 404, hiddenText: "RESTRICTED_OWNER_DETAIL" },
+      );
+      assert.equal((await mcpCall("cg_link_nodes", {
+        sourceId: publicNode.id, targetId: privateNode.id, kind: "supersedes",
+      })).code, "NOT_FOUND");
+      assert.equal((await mcpCall("cg_ingest_turn", {
+        userMessage: "Roll back this incomplete turn.", retractNodeIds: [privateNode.id],
+      })).code, "NOT_FOUND");
+      const correction = "把“负责人为 Iris”改为“负责人为 Noura”。";
+      const ingested = await mcpCall("cg_ingest_turn", { userMessage: correction, retractScopes: ["owner"] });
+      assert.equal(ingested.ok, true);
+      assert.deepEqual(ingested.supersededNodeIds, []);
+      assert.deepEqual(ingested.retractedNodeIds, []);
+      const added = await mcpCall("cg_add_node", {
+        id: "blind_correction", kind: "fact", content: correction, aclScopes: ["personal:private"],
+      });
+      assert.deepEqual(added.node, { id: "blind_correction" });
+      assert.equal(store.getNodeRaw(graphId, "blind_correction").content, correction);
+      assert.deepEqual(store.getNodeRaw(graphId, privateNode.id), privateNode);
+      assert.deepEqual(store.getNodeRaw(graphId, hiddenHead.id), hiddenHead);
+      assert.equal(store.getAclPolicy().strictCodingAgentMode, false);
+    } finally {
+      await strict.close();
+      store.close();
     }
   });
 

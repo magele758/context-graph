@@ -4902,9 +4902,9 @@ describe("v0.2.7 Semicolon Clause Splitting, Chinese Quote Normalization & Corre
       assert.equal(compileRes.status, 200);
       const compileBody = (await compileRes.json()) as { promptText: string };
       assert.ok(compileBody.promptText.includes("Noura"));
-      assert.ok(compileBody.promptText.includes("80"));
+      assert.match(compileBody.promptText, /预算为\s*80(?!\d)/);
       assert.ok(!compileBody.promptText.includes("Iris"));
-      assert.ok(!compileBody.promptText.includes("73"));
+      assert.ok(!/预算为\s*73(?!\d)/.test(compileBody.promptText));
 
       // 2. MCP cg_ingest_turn end-to-end
       const mcp = new ContextGraphMcpSession(app.store);

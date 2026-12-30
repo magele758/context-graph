@@ -265,49 +265,30 @@ function canCopyAclInto(
   return true;
 }
 
-const scopedAclPolicies = new WeakMap<GraphStore, Array<(base: ResolvedAclPolicy) => ResolvedAclPolicy>>();
+const scopedAclPolicies = new WeakMap<GraphStore, {
+  base: ResolvedAclPolicy;
+  effective: ResolvedAclPolicy;
+}>();
 
 export function runWithScopedAclPolicy<T>(
   store: GraphStore,
   aclPolicies: readonly AclPolicyOptions[],
-  fn: () => T,
+  fn: (policy: ResolvedAclPolicy) => T,
 ): T {
-  const mergeAll = (base: ResolvedAclPolicy): ResolvedAclPolicy =>
-    aclPolicies.reduce<ResolvedAclPolicy>((acc, policy) => mergeAclPolicy(acc, policy), base);
-  const ownDesc = Object.getOwnPropertyDescriptor(store, "getAclPolicy");
-  const canOverrideOwn = ownDesc ? ownDesc.configurable === true : Object.isExtensible(store);
-  if (canOverrideOwn) {
-    const baseGetAclPolicy = store.getAclPolicy;
-    Object.defineProperty(store, "getAclPolicy", {
-      value(this: GraphStore): ResolvedAclPolicy {
-        return mergeAll(baseGetAclPolicy.call(this));
-      },
-      writable: true,
-      configurable: true,
-      enumerable: false,
-    });
-    try {
-      return fn();
-    } finally {
-      if (ownDesc) {
-        Object.defineProperty(store, "getAclPolicy", ownDesc);
-      } else {
-        delete (store as { getAclPolicy?: unknown }).getAclPolicy;
-      }
-    }
-  }
-  let stack = scopedAclPolicies.get(store);
-  if (!stack) {
-    stack = [];
-    scopedAclPolicies.set(store, stack);
-  }
-  stack.push(mergeAll);
+  const previous = scopedAclPolicies.get(store);
+  const base = previous?.base ?? store.getAclPolicy();
+  const effective = aclPolicies.reduce<ResolvedAclPolicy>(mergeAclPolicy, base);
+  scopedAclPolicies.set(store, { base, effective });
   try {
-    return fn();
+    return fn(effective);
   } finally {
-    stack.pop();
-    if (stack.length === 0) scopedAclPolicies.delete(store);
+    if (previous) scopedAclPolicies.set(store, previous);
+    else scopedAclPolicies.delete(store);
   }
+}
+
+export function frozenRevisionTargetFromRender(text: string): string | null {
+  return /^<revision of="([^"]+)"/.exec(text)?.[1] ?? null;
 }
 
 function validateAllowUntrustedContent(value: unknown): void {
@@ -396,6 +377,7 @@ export class GraphStore {
   private readonly aclPolicyOverride?: AclPolicyOptions;
   private closed = false;
   private txDepth = 0;
+  #scopedWriteOptions?: ExpandNodeOptions;
 
   constructor(dbPath = ":memory:", options?: { aclPolicy?: AclPolicyOptions }) {
     this.aclPolicyOverride = options?.aclPolicy;
@@ -408,14 +390,28 @@ export class GraphStore {
   }
 
   getAclPolicy(): ResolvedAclPolicy {
-    let policy = resolveAclPolicy(this.aclPolicyOverride);
-    const overrides = scopedAclPolicies.get(this);
-    if (overrides) {
-      for (const merge of overrides) {
-        policy = merge(policy);
-      }
+    return scopedAclPolicies.get(this)?.effective ?? resolveAclPolicy(this.aclPolicyOverride);
+  }
+
+  private getEffectiveAclPolicy(): ResolvedAclPolicy {
+    return scopedAclPolicies.get(this)?.effective ?? this.getAclPolicy();
+  }
+
+  /** Preserve the request view through synchronous writes, including legacy overrides. */
+  runWithScopedWrites<T>(opts: ExpandNodeOptions, fn: () => T): T {
+    const previous = this.#scopedWriteOptions;
+    this.#scopedWriteOptions = opts;
+    try {
+      return fn();
+    } finally {
+      this.#scopedWriteOptions = previous;
     }
-    return policy;
+  }
+
+  private getWriteViewerAccess(opts?: ExpandNodeOptions): ViewerAccessContext | undefined {
+    const effective = this.#scopedWriteOptions ?? opts;
+    if (effective === undefined) return undefined;
+    return { viewerScopes: effective.viewerScopes, policy: this.getEffectiveAclPolicy() };
   }
 
   private initSchema(): void {
@@ -753,11 +749,11 @@ export class GraphStore {
   getNode(graphId: string, nodeId: string, opts?: ExpandNodeOptions): GraphNode {
     const node = this.getNodeRaw(graphId, nodeId);
     if (opts === undefined) return node;
-    const policy = this.getAclPolicy();
+    const policy = this.getEffectiveAclPolicy();
     if (!isNodeVisibleToScopes(node, opts.viewerScopes, policy)) {
       throw new NotFoundError(`Node '${nodeId}' not found in graph '${graphId}'`);
     }
-    return this.redactHiddenSuccessor(node, opts.viewerScopes, policy);
+    return this.redactHiddenNodeReferences(node, opts.viewerScopes, policy);
   }
 
   /** Unfiltered lookup for trusted internal callers. */
@@ -773,10 +769,10 @@ export class GraphStore {
   }
 
   listNodes(graphId: string, filter?: ListNodesFilter): GraphNode[] {
-    const policy = this.getAclPolicy();
+    const policy = this.getEffectiveAclPolicy();
     return this.listAllNodesRaw(graphId, filter)
       .filter((node) => isNodeVisibleToScopes(node, filter?.viewerScopes, policy))
-      .map((node) => this.redactHiddenSuccessor(node, filter?.viewerScopes, policy));
+      .map((node) => this.redactHiddenNodeReferences(node, filter?.viewerScopes, policy));
   }
 
   /** Unfiltered listing for trusted internal callers. */
@@ -809,7 +805,7 @@ export class GraphStore {
   }
 
   listEdges(graphId: string, filter?: ListEdgesFilter): GraphEdge[] {
-    const policy = this.getAclPolicy();
+    const policy = this.getEffectiveAclPolicy();
     const nodes = this.listAllNodesRaw(graphId).filter(
       (node) => isNodeVisibleToScopes(node, filter?.viewerScopes, policy),
     );
@@ -831,19 +827,26 @@ export class GraphStore {
     return rows.map((r) => this.hydrateEdge(r));
   }
 
-  private redactHiddenSuccessor(
+  private redactHiddenNodeReferences(
     node: GraphNode,
     viewerScopes: string[] | undefined,
     policy: ResolvedAclPolicy,
+    visibleIds?: ReadonlySet<string>,
   ): GraphNode {
-    if (!node.supersededBy) return node;
-    const successor = this.db
-      .prepare("SELECT acl_scopes_json FROM nodes WHERE graph_id = ? AND id = ?")
-      .get(node.graphId, node.supersededBy) as Pick<RawNodeRow, "acl_scopes_json"> | undefined;
-    const aclScopes = this.parseJsonArray(successor?.acl_scopes_json) as string[];
-    return isNodeVisibleToScopes({ aclScopes }, viewerScopes, policy)
-      ? node
-      : { ...node, supersededBy: null };
+    const isVisible = (id: string): boolean => {
+      if (visibleIds) return visibleIds.has(id);
+      const row = this.db
+        .prepare("SELECT acl_scopes_json FROM nodes WHERE graph_id = ? AND id = ?")
+        .get(node.graphId, id) as Pick<RawNodeRow, "acl_scopes_json"> | undefined;
+      return row !== undefined && isNodeVisibleToScopes(
+        { aclScopes: this.parseJsonArray(row.acl_scopes_json) as string[] }, viewerScopes, policy,
+      );
+    };
+    const predecessor = node.frozenRender && frozenRevisionTargetFromRender(node.frozenRender);
+    const supersededBy = node.supersededBy && !isVisible(node.supersededBy) ? null : node.supersededBy;
+    const frozenRender = predecessor && !isVisible(predecessor) ? null : node.frozenRender;
+    if (supersededBy === node.supersededBy && frozenRender === node.frozenRender) return node;
+    return { ...node, supersededBy, frozenRender };
   }
 
   private getActiveTaskScope(graphId: string): string | null {
@@ -882,13 +885,50 @@ export class GraphStore {
       .run(JSON.stringify(meta), now, graphId);
   }
 
+  private maxVisibleResourceVersion(
+    graphId: string,
+    resourceKey: string,
+    viewerAccess?: ViewerAccessContext,
+  ): number {
+    if (viewerAccess) {
+      const rows = this.db
+        .prepare("SELECT version, acl_scopes_json FROM nodes WHERE graph_id = ? AND resource_key = ? ORDER BY version DESC")
+        .all(graphId, resourceKey) as unknown as Array<Pick<RawNodeRow, "version" | "acl_scopes_json">>;
+      const latest = rows.find((row) => this.isRowVisible(row, viewerAccess));
+      return latest?.version ?? 0;
+    }
+    const row = this.db
+      .prepare("SELECT COALESCE(MAX(version), 0) AS version FROM nodes WHERE graph_id = ? AND resource_key = ?")
+      .get(graphId, resourceKey) as Pick<RawNodeRow, "version">;
+    return row.version;
+  }
+
+  private isRowVisible(row: Pick<RawNodeRow, "acl_scopes_json">, access: ViewerAccessContext): boolean {
+    return isNodeVisibleToScopes(
+      { aclScopes: this.parseJsonArray(row.acl_scopes_json) as string[] }, access.viewerScopes, access.policy,
+    );
+  }
+
+  private maxVisibleTurn(graphId: string, viewerAccess?: ViewerAccessContext): number {
+    if (viewerAccess) {
+      const rows = this.db
+        .prepare("SELECT turn, acl_scopes_json FROM nodes WHERE graph_id = ? ORDER BY turn DESC")
+        .all(graphId) as unknown as Array<Pick<RawNodeRow, "turn" | "acl_scopes_json">>;
+      return rows.find((row) => this.isRowVisible(row, viewerAccess))?.turn ?? 0;
+    }
+    const row = this.db
+      .prepare("SELECT COALESCE(MAX(turn), 0) AS turn FROM nodes WHERE graph_id = ?")
+      .get(graphId) as Pick<RawNodeRow, "turn">;
+    return row.turn;
+  }
+
   private findCorrectionTargets(
     graphId: string,
     corrections: readonly CorrectionOperation[],
     preferredScope: string,
     activeTaskScope: string | null,
     incomingAclScopes: readonly string[] = [],
-    policy = this.getAclPolicy(),
+    policy = this.getEffectiveAclPolicy(),
     viewerAccess?: ViewerAccessContext,
     inheritTargetAcl = false,
   ): MatchedCorrectionTarget[] {
@@ -1078,12 +1118,14 @@ export class GraphStore {
           .map((scope) => scope.trim())
       : [];
     const viewerAccess = internalOpts?.viewerAccess;
-    const policy = viewerAccess?.policy ?? this.getAclPolicy();
+    const policy = viewerAccess?.policy ?? this.getEffectiveAclPolicy();
     const seqRow = this.db
-      .prepare("SELECT COALESCE(MAX(seq), 0) as max_seq, COALESCE(MAX(turn), 1) as max_turn FROM nodes WHERE graph_id = ?")
-      .get(graphId) as { max_seq: number; max_turn: number };
+      .prepare("SELECT COALESCE(MAX(seq), 0) as max_seq FROM nodes WHERE graph_id = ?")
+      .get(graphId) as { max_seq: number };
     const seq = Number(seqRow.max_seq) + 1;
-    const turn = typeof input.turn === "number" && input.turn >= 1 ? Math.floor(input.turn) : Number(seqRow.max_turn);
+    const turn = typeof input.turn === "number" && input.turn >= 1
+      ? Math.floor(input.turn)
+      : Math.max(1, this.maxVisibleTurn(graphId, viewerAccess));
 
     const id = input.id?.trim() || `n_${seq}_${randomUUID().slice(0, 8)}`;
     const dup = this.db
@@ -1101,10 +1143,7 @@ export class GraphStore {
     let authorityGuardNodes: RawNodeRow[] = [];
 
     if (resourceKey) {
-      const maxVerRow = this.db
-        .prepare("SELECT COALESCE(MAX(version), 0) as max_ver FROM nodes WHERE graph_id = ? AND resource_key = ?")
-        .get(graphId, resourceKey) as { max_ver: number };
-      version = Number(maxVerRow.max_ver) + 1;
+      version = this.maxVisibleResourceVersion(graphId, resourceKey, viewerAccess) + 1;
       if (status === "active") {
         priorActiveForResource = this.db
           .prepare("SELECT * FROM nodes WHERE graph_id = ? AND resource_key = ? AND status = 'active' ORDER BY seq ASC")
@@ -1177,10 +1216,7 @@ export class GraphStore {
           // Inherit target's resourceKey when caller did not supply an explicit one
           if (!resourceKey && primary.node.resourceKey) {
             resourceKey = primary.node.resourceKey;
-            const maxVerRow = this.db
-              .prepare("SELECT COALESCE(MAX(version), 0) as max_ver FROM nodes WHERE graph_id = ? AND resource_key = ?")
-              .get(graphId, resourceKey) as { max_ver: number };
-            version = Math.max(version, Number(maxVerRow.max_ver) + 1);
+            version = this.maxVisibleResourceVersion(graphId, resourceKey, viewerAccess) + 1;
           }
 
           // Assemble deduplicated replacement content, preserving any extra non-correction clauses in the incoming text
@@ -1407,8 +1443,7 @@ export class GraphStore {
 
   addNode(graphId: string, input: AddNodeInput, opts?: ExpandNodeOptions): GraphNode {
     this.ensureGraphExists(graphId);
-    const viewerAccess: ViewerAccessContext | undefined =
-      opts !== undefined ? { viewerScopes: opts.viewerScopes, policy: this.getAclPolicy() } : undefined;
+    const viewerAccess = this.getWriteViewerAccess(opts);
     return this.runInTransaction(() =>
       this.addNodeInternal(
         graphId,
@@ -1644,9 +1679,10 @@ export class GraphStore {
     return this.hydrateEdge(created);
   }
 
-  addEdge(graphId: string, input: AddEdgeInput): GraphEdge {
+  addEdge(graphId: string, input: AddEdgeInput, opts?: ExpandNodeOptions): GraphEdge {
     this.ensureGraphExists(graphId);
-    return this.runInTransaction(() => this.addEdgeInternal(graphId, input));
+    const viewerAccess = this.getWriteViewerAccess(opts);
+    return this.runInTransaction(() => this.addEdgeInternal(graphId, input, viewerAccess));
   }
 
   /**
@@ -1660,20 +1696,16 @@ export class GraphStore {
     this.ensureGraphExists(graphId);
     const { allowUntrustedContent } = input;
     validateAllowUntrustedContent(allowUntrustedContent);
-    const policy = this.getAclPolicy();
-    const viewerAccess: ViewerAccessContext | undefined =
-      opts !== undefined ? { viewerScopes: opts.viewerScopes, policy } : undefined;
+    const policy = this.getEffectiveAclPolicy();
+    const viewerAccess = this.getWriteViewerAccess(opts);
     const isNodeVisible = (node: Pick<GraphNode, "aclScopes">): boolean =>
       viewerAccess === undefined ||
       isNodeVisibleToScopes(node, viewerAccess.viewerScopes, viewerAccess.policy);
     return this.runInTransaction(() => {
-      const turnRow = this.db
-        .prepare("SELECT COALESCE(MAX(turn), 0) as max_turn FROM nodes WHERE graph_id = ?")
-        .get(graphId) as { max_turn: number };
       const turn =
         typeof input.turn === "number" && input.turn >= 1
           ? Math.floor(input.turn)
-          : Number(turnRow.max_turn) + 1;
+          : this.maxVisibleTurn(graphId, viewerAccess) + 1;
       const explicitScope = input.scope?.trim() || null;
       const scope = explicitScope || "global";
 
@@ -2293,7 +2325,7 @@ export class GraphStore {
   }
 
   queryTimeline(graphId: string, opts: TimelineQueryOptions = {}): TimelineEntry[] {
-    const policy = this.getAclPolicy();
+    const policy = this.getEffectiveAclPolicy();
     const nodes = this.listAllNodesRaw(graphId).filter((node) => {
       if (opts.resourceKey !== undefined && node.resourceKey !== opts.resourceKey) return false;
       if (!isNodeVisibleToScopes(node, opts.viewerScopes, policy)) return false;
@@ -2314,12 +2346,12 @@ export class GraphStore {
     });
     return nodes
       .sort((a, b) => compareTimestamps(a.validFrom, b.validFrom) || compareTimestamps(a.recordedAt, b.recordedAt) || a.seq - b.seq)
-      .map((node) => this.redactHiddenSuccessor(node, opts.viewerScopes, policy));
+      .map((node) => this.redactHiddenNodeReferences(node, opts.viewerScopes, policy));
   }
 
   forkGraph(parentGraphId: string, input: ForkGraphInput = {}): ForkGraphResult {
     const parent = this.getGraph(parentGraphId);
-    const policy = this.getAclPolicy();
+    const policy = this.getEffectiveAclPolicy();
     return this.runInTransaction(() => {
       const child = this.createGraph({
         id: input.id ?? input.graphId ?? input.childGraphId,
@@ -2388,7 +2420,7 @@ export class GraphStore {
   mergeGraph(targetGraphId: string, input: MergeGraphInput): MergeGraphResult {
     this.ensureGraphExists(targetGraphId);
     this.ensureGraphExists(input.sourceGraphId);
-    const policy = this.getAclPolicy();
+    const policy = this.getEffectiveAclPolicy();
     return this.runInTransaction(() => {
       const sourceNodes = this.listAllNodesRaw(input.sourceGraphId, { status: "active" }).filter(
         (node) => isNodeVisibleToScopes(node, input.viewerScopes, policy),
@@ -2492,7 +2524,7 @@ export class GraphStore {
   exportKnowledgeBundle(graphId: string, opts: KnowledgeBundleOptions = {}): KnowledgeBundle {
     const allowedKinds = new Set(opts.kinds ?? ["decision", "fact", "artifact", "constraint"]);
     const minRank = AUTHORITY_RANK[opts.minAuthority ?? "agent_proposal"] ?? 1;
-    const policy = this.getAclPolicy();
+    const policy = this.getEffectiveAclPolicy();
     const nodes = this.listAllNodesRaw(graphId, { status: "active" }).filter((node) =>
       allowedKinds.has(node.kind) && (AUTHORITY_RANK[node.authority] ?? 1) >= minRank &&
       isNodeVisibleToScopes(node, opts.viewerScopes, policy),
@@ -2526,7 +2558,7 @@ export class GraphStore {
   }
 
   getStats(graphId: string, opts?: GraphStatsOptions): GraphStats {
-    const policy = this.getAclPolicy();
+    const policy = this.getEffectiveAclPolicy();
     const nodes = this.listAllNodesRaw(graphId).filter(
       (node) => isNodeVisibleToScopes(node, opts?.viewerScopes, policy),
     );
@@ -2575,7 +2607,7 @@ export class GraphStore {
   getGraphSnapshot(graphId: string, opts?: GraphSnapshotOptions): GraphSnapshot {
     const graph = this.getGraph(graphId);
     const allNodes = this.listAllNodesRaw(graphId);
-    const policy = this.getAclPolicy();
+    const policy = this.getEffectiveAclPolicy();
     const visibleNodes = allNodes.filter((node) => isNodeVisibleToScopes(node, opts?.viewerScopes, policy));
     const edges = edgesBetweenNodes(this.listAllEdgesRaw(graphId), visibleNodes);
     const stats = this.computeStats(visibleNodes, edges);
@@ -2584,7 +2616,7 @@ export class GraphStore {
     }
     const visibleIds = new Set(visibleNodes.map((node) => node.id));
     const nodes = visibleNodes.map((node) =>
-      node.supersededBy && !visibleIds.has(node.supersededBy) ? { ...node, supersededBy: null } : node,
+      this.redactHiddenNodeReferences(node, opts?.viewerScopes, policy, visibleIds),
     );
     // Tokens from an earlier compile may encode a wider view than this snapshot.
     return { graph: { ...graph, lastCompiledTokenIds: [] }, stats, nodes, edges };
@@ -2603,7 +2635,7 @@ export class GraphStore {
    */
   toMermaid(graphId: string, options?: ToMermaidOptions): string {
     const includeInactive = options?.includeInactive ?? true;
-    const policy = this.getAclPolicy();
+    const policy = this.getEffectiveAclPolicy();
     const nodes = this.listAllNodesRaw(graphId, { status: includeInactive ? undefined : "active" }).filter(
       (node) => isNodeVisibleToScopes(node, options?.viewerScopes, policy),
     );

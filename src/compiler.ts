@@ -16,7 +16,7 @@ import {
   stripRegexLinear,
   truncateAtWordBoundary,
 } from "./excerpt.ts";
-import type { GraphStore } from "./graph-store.ts";
+import { frozenRevisionTargetFromRender, type GraphStore } from "./graph-store.ts";
 import {
   ContextGraphError,
   type AgentLoopCompatibleMessage,
@@ -165,11 +165,6 @@ interface PlannedZone1Block {
   tokens: number;
   placement: "inside" | "outside";
   emitEntry: boolean;
-}
-
-function frozenRevisionTargetFromRender(text: string): string | null {
-  const match = /^<revision of="([^"]+)"/.exec(text);
-  return match?.[1] ?? null;
 }
 
 function frozenRevisionTargetId(

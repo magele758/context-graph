@@ -105,6 +105,9 @@ describe("v0.3 MCP tool surface", () => {
     for (const key of ["viewerScopes", "asOfValidTime", "asOfRecordedTime"]) {
       assert.ok(props("cg_compile_context").includes(key), key);
     }
+    for (const name of ["cg_add_node", "cg_link_nodes", "cg_ingest_turn", "cg_ingest_artifacts"]) {
+      assert.equal(property(name, "viewerScopes")?.type, "array", name);
+    }
     for (const name of ["cg_ingest_turn", "cg_ingest_artifacts"]) {
       assert.equal(property(name, "allowUntrustedContent")?.type, "boolean", name);
     }

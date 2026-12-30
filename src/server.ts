@@ -5,7 +5,6 @@ import { gunzipSync } from "node:zlib";
 import {
   canonicalizeIsoTimestamp,
   isNodeVisibleToScopes,
-  mergeAclPolicy,
   validateTtlOptions,
   type AclPolicyOptions,
   type ResolvedAclPolicy,
@@ -519,35 +518,28 @@ function applyServerAclPolicy(store: GraphStore, aclPolicy: AclPolicyOptions): G
   const existing = WRAPPED_STORE_META.get(store);
   const targetStore = existing ? existing.target : store;
   const aclPolicies = existing ? [...existing.aclPolicies, aclPolicy] : [aclPolicy];
-  const mergeAll = (base: ResolvedAclPolicy): ResolvedAclPolicy =>
-    aclPolicies.reduce<ResolvedAclPolicy>((acc, policy) => mergeAclPolicy(acc, policy), base);
-  let activeDepth = 0;
-  const withMergedAcl = <T>(fn: () => T): T => {
-    if (activeDepth > 0) return fn();
-    activeDepth++;
-    try {
-      return runWithScopedAclPolicy(targetStore, aclPolicies, fn);
-    } finally {
-      activeDepth--;
-    }
+  let activePolicy: ResolvedAclPolicy | undefined;
+  const withMergedAcl = <T>(fn: (policy: ResolvedAclPolicy) => T): T => {
+    if (activePolicy) return fn(activePolicy);
+    return runWithScopedAclPolicy(targetStore, aclPolicies, (policy) => {
+      activePolicy = policy;
+      try {
+        return fn(policy);
+      } finally {
+        activePolicy = undefined;
+      }
+    });
   };
-  const wrapped = new Proxy(targetStore, {
-    get(target, prop) {
-      const ownDesc = Object.getOwnPropertyDescriptor(target, prop);
-      if (ownDesc && !ownDesc.configurable && !ownDesc.writable && "value" in ownDesc) {
-        return ownDesc.value;
-      }
-      if (prop === "getAclPolicy") {
-        return () => mergeAll(withMergedAcl(() => target.getAclPolicy()));
-      }
-      const value = withMergedAcl(() => Reflect.get(target, prop, target));
-      if (typeof value !== "function") {
-        return value;
-      }
-      return (...args: unknown[]) => withMergedAcl(() => Reflect.apply(value, target, args));
+  // Use a separate proxy target so an immutable own method can still be wrapped.
+  const wrapped = new Proxy<GraphStore>(Object.create(Object.getPrototypeOf(targetStore)), {
+    get(_target, prop) {
+      if (prop === "getAclPolicy") return () => withMergedAcl((policy) => policy);
+      const value = withMergedAcl(() => Reflect.get(targetStore, prop, targetStore));
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => withMergedAcl(() => Reflect.apply(value, targetStore, args));
     },
-    set(target, prop, value) {
-      return withMergedAcl(() => Reflect.set(target, prop, value, target));
+    set(_target, prop, value) {
+      return withMergedAcl(() => Reflect.set(targetStore, prop, value, targetStore));
     },
   });
   WRAPPED_STORE_META.set(wrapped, { target: targetStore, aclPolicies });
@@ -721,7 +713,7 @@ export function createContextGraphServer(
             );
             return;
           }
-          const rpcResult = handleMcpJsonRpc(store, parsed);
+          const rpcResult = handleMcpJsonRpc(store, parsed, { scopeWrites: true });
           if (rpcResult === null) {
             sendNoBody(res, 202, origin);
             return;
@@ -835,7 +827,10 @@ export function createContextGraphServer(
             }
           }
           try {
-            const { id } = store.addNode(graphId, body as unknown as AddNodeInput, { viewerScopes });
+            const writeOptions = { viewerScopes };
+            const { id } = store.runWithScopedWrites(writeOptions, () =>
+              store.addNode(graphId, body as unknown as AddNodeInput, writeOptions),
+            );
             const node = findVisibleNode(store, graphId, id, viewerScopes) ?? { id };
             sendJson(res, 201, { ok: true, node }, origin);
           } catch (err) {
@@ -896,7 +891,10 @@ export function createContextGraphServer(
           const targetId = requireNonEmptyString(body.targetId, "targetId");
           store.getNode(graphId, sourceId, { viewerScopes });
           store.getNode(graphId, targetId, { viewerScopes });
-          const edge = store.addEdge(graphId, { ...body, kind, sourceId, targetId });
+          const writeOptions = { viewerScopes };
+          const edge = store.runWithScopedWrites(writeOptions, () =>
+            store.addEdge(graphId, { ...body, kind, sourceId, targetId }, writeOptions),
+          );
           sendJson(res, 201, { ok: true, edge }, origin);
           return;
         }
@@ -910,7 +908,10 @@ export function createContextGraphServer(
         if (subPath === "ingest" && method === "POST") {
           const body = await readJsonBody(req);
           validateAllowUntrustedContent(body.allowUntrustedContent);
-          const result = store.ingestTurn(graphId, body as unknown as IngestTurnInput, { viewerScopes });
+          const writeOptions = { viewerScopes };
+          const result = store.runWithScopedWrites(writeOptions, () =>
+            store.ingestTurn(graphId, body as unknown as IngestTurnInput, writeOptions),
+          );
           sendJson(res, 201, { ok: true, ...result }, origin);
           return;
         }

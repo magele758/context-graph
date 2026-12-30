@@ -5,7 +5,7 @@ import {
   validateIngestArtifactsOptions,
   validateToolEvents,
 } from "./artifact-engine.ts";
-import { canonicalizeIsoTimestamp, validateTtlOptions } from "./acl.ts";
+import { canonicalizeIsoTimestamp, isNodeVisibleToScopes, validateTtlOptions } from "./acl.ts";
 import { compileContext, validateCompileOptions } from "./compiler.ts";
 import { GraphStore } from "./graph-store.ts";
 import {
@@ -19,6 +19,7 @@ import {
   type AddNodeInput,
   type CreateGraphInput,
   type EvidenceRef,
+  type ExpandNodeOptions,
   type GraphNode,
   type IngestTurnInput,
   type KnowledgeBundleOptions,
@@ -82,6 +83,7 @@ export const MCP_TOOLS = [
       type: "object",
       properties: {
         graphId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
         id: { type: "string" },
         turn: { type: "integer" },
         kind: { type: "string", enum: [...NODE_KINDS] },
@@ -148,6 +150,7 @@ export const MCP_TOOLS = [
       type: "object",
       properties: {
         graphId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
         sourceId: { type: "string" },
         targetId: { type: "string" },
         kind: { type: "string", enum: [...EDGE_KINDS] },
@@ -165,6 +168,7 @@ export const MCP_TOOLS = [
       type: "object",
       properties: {
         graphId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
         turn: { type: "integer" },
         scope: { type: "string" },
         system: { type: "string" },
@@ -204,6 +208,7 @@ export const MCP_TOOLS = [
       type: "object",
       properties: {
         graphId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
         events: {
           type: "array",
           items: {
@@ -495,9 +500,18 @@ function withoutEmbedding({ embedding: _embedding, ...node }: GraphNode) {
 
 export class ContextGraphMcpSession {
   readonly store: GraphStore;
+  private readonly scopeWrites: boolean;
 
-  constructor(store: GraphStore) {
+  constructor(store: GraphStore, options?: { scopeWrites?: boolean }) {
     this.store = store;
+    this.scopeWrites = options?.scopeWrites === true;
+  }
+
+  private scopedWrite<T>(args: Record<string, unknown>, write: (opts?: ExpandNodeOptions) => T): T {
+    const viewerScopes = viewerScopesArg(args.viewerScopes);
+    if (!this.scopeWrites && viewerScopes === undefined) return write();
+    const opts = { viewerScopes };
+    return this.store.runWithScopedWrites(opts, () => write(opts));
   }
 
   handlePayload(payload: unknown): JsonRpcResponse | JsonRpcResponse[] | null {
@@ -658,7 +672,15 @@ export class ContextGraphMcpSession {
       case "cg_add_node": {
         const graphId = requireNonEmptyString(args.graphId, "graphId");
         const { graphId: _ignored, ...rest } = args;
-        const node = this.store.addNode(graphId, toAddNodeInput(rest));
+        const input = toAddNodeInput(rest);
+        const node = this.scopedWrite(args, (opts) => {
+          const created = this.store.addNode(graphId, input, opts);
+          if (!opts) return created;
+          if (!isNodeVisibleToScopes(created, opts.viewerScopes, this.store.getAclPolicy())) {
+            return { id: created.id };
+          }
+          return this.store.getNode(graphId, created.id, opts);
+        });
         return { ok: true, node };
       }
       case "cg_link_nodes": {
@@ -666,14 +688,17 @@ export class ContextGraphMcpSession {
         const sourceId = requireNonEmptyString(args.sourceId, "sourceId");
         const targetId = requireNonEmptyString(args.targetId, "targetId");
         const { graphId: _ignored, ...rest } = args;
-        const edge = this.store.addEdge(graphId, { ...rest, sourceId, targetId } as unknown as AddEdgeInput);
+        const input = { ...rest, sourceId, targetId } as unknown as AddEdgeInput;
+        const edge = this.scopedWrite(args, (opts) => this.store.addEdge(graphId, input, opts));
         return { ok: true, edge };
       }
       case "cg_ingest_turn": {
         const graphId = requireNonEmptyString(args.graphId, "graphId");
         optionalBoolean("allowUntrustedContent", args.allowUntrustedContent);
         const { graphId: _ignored, ...rest } = args;
-        const res = this.store.ingestTurn(graphId, rest as unknown as IngestTurnInput);
+        const res = this.scopedWrite(args, (opts) =>
+          this.store.ingestTurn(graphId, rest as unknown as IngestTurnInput, opts),
+        );
         return { ok: true, ...res };
       }
       case "cg_ingest_artifacts": {
@@ -843,8 +868,9 @@ export class ContextGraphMcpSession {
 export function handleMcpJsonRpc(
   store: GraphStore,
   req: unknown,
+  options?: { scopeWrites?: boolean },
 ): JsonRpcResponse | JsonRpcResponse[] | null {
-  const session = new ContextGraphMcpSession(store);
+  const session = new ContextGraphMcpSession(store, options);
   return session.handlePayload(req);
 }
 

@@ -111,7 +111,7 @@ npm start
 
 ## v0.3: Multi-Agent Shared Hot Graph
 
-Several agents (or people) can read and write one graph. ACL, CAS, authority, bi-temporal, TTL and `allowUntrustedContent` fields are accepted by `GraphStore.addNode`, `POST /v1/graphs/:id/nodes` and `cg_add_node`. Turn and artifact ingestion do not take `aclScopes` or TTL, so ingested nodes are public; they do accept `allowUntrustedContent`.
+Several agents (or people) can read and write one graph. ACL, CAS, authority, bi-temporal, TTL and `allowUntrustedContent` fields are accepted by `GraphStore.addNode`, `POST /v1/graphs/:id/nodes` and `cg_add_node`. Turn and artifact ingestion accept `allowUntrustedContent`. New ingestion nodes are public by default. Turn corrections inherit the ACL scopes of the nodes they replace.
 
 | Feature | Behaviour |
 | :--- | :--- |
@@ -125,7 +125,7 @@ Several agents (or people) can read and write one graph. ACL, CAS, authority, bi
 | **Fork / merge** | A fork copies active `pinned_prefix` / `stable_frame` nodes, plus `scope` if given, after ACL filtering. Merge skips unchanged copies and adds the rest of the visible source nodes. |
 | **Knowledge bundle** | Exports active `decision` / `fact` / `artifact` / `constraint` nodes with author, authority, evidence and dependencies as JSON items and Markdown. Filter by `kinds`, `minAuthority`, `viewerScopes`. |
 
-ACL coverage: `compileContext`, `listNodes`, `expandNode`, `getGraphSnapshot`, `queryTimeline`, `exportKnowledgeBundle`, `GET /v1/graphs/:id/edges`, `GET /v1/graphs/:id/mermaid` (`cg_export_mermaid`), `forkGraph` and `mergeGraph`. Hidden nodes are omitted from lists and exports; expanding a hidden node returns `404`. Edges appear only when both endpoints are visible. Omitting `viewerScopes` still applies the private-scope redline; other non-private ACL scopes remain visible until the caller passes `viewerScopes`.
+ACL coverage: `compileContext`, `listNodes`, `expandNode`, `getGraphSnapshot`, `queryTimeline`, `exportKnowledgeBundle`, `GET /v1/graphs/:id/edges`, `GET /v1/graphs/:id/mermaid` (`cg_export_mermaid`), `forkGraph` and `mergeGraph`. Hidden nodes are omitted from lists and exports; expanding a hidden node returns `404`. Edges appear only when both endpoints are visible. Omitting `viewerScopes` still applies the private-scope redline. Other non-private ACL scopes remain visible until the caller passes `viewerScopes`. REST node, edge and turn writes accept query `viewerScopes`. Streamable HTTP MCP applies the same write visibility using the tools’ `viewerScopes` argument. Artifact ingestion accepts `viewerScopes` in the request body or nested `options`, with the REST query as a fallback.
 
 Limits to know before relying on it:
 
@@ -237,10 +237,10 @@ Add to your MCP client configuration (`claude_desktop_config.json`, Cursor, Anti
 
 Exposed MCP Tools:
 - `cg_create_graph`
-- `cg_add_node` (`aclScopes`, `ttlSeconds` / `ttlDays`, `allowUntrustedContent`; omitted `validTo` becomes UTC `validFrom + ttl`)
-- `cg_link_nodes`
-- `cg_ingest_turn` (`allowUntrustedContent`; write guard rejects secrets and prompt injections)
-- `cg_ingest_artifacts` (`allowUntrustedContent`; write guard rejects secrets and prompt injections)
+- `cg_add_node` (`viewerScopes`, `aclScopes`, `ttlSeconds` / `ttlDays`, `allowUntrustedContent`; omitted `validTo` becomes UTC `validFrom + ttl`)
+- `cg_link_nodes` (`viewerScopes`)
+- `cg_ingest_turn` (`viewerScopes`, `allowUntrustedContent`; write guard rejects secrets and prompt injections)
+- `cg_ingest_artifacts` (`viewerScopes`, `allowUntrustedContent`; write guard rejects secrets and prompt injections)
 - `cg_compile_context` (v0.3: `viewerScopes`, `asOfValidTime`, `asOfRecordedTime`)
 - `cg_export_mermaid` (`viewerScopes`; hidden nodes and their edges are omitted)
 - `cg_expand_node` (v0.3: `viewerScopes`)
