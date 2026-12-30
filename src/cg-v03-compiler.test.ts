@@ -1672,11 +1672,15 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
         content: "Z1_PUB_V2_RULE: public general-availability policy.",
         aclScopes: [],
       });
-      store.addEdge(g.id, {
-        sourceId: "z1_pub_v2",
-        targetId: "z1_priv_v1",
-        kind: "supersedes",
-      });
+      store.addEdge(
+        g.id,
+        {
+          sourceId: "z1_pub_v2",
+          targetId: "z1_priv_v1",
+          kind: "supersedes",
+        },
+        { viewerScopes: ["*"] },
+      );
       assert.equal(store.getNodeRaw(g.id, "z1_priv_v1").status, "superseded");
       assert.equal(store.getNodeRaw(g.id, "z1_priv_v1").supersededBy, "z1_pub_v2");
 
