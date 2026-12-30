@@ -1,3 +1,4 @@
+import { isNodeVisibleToScopes } from "./acl.ts";
 import {
   compactCodeExcerpt,
   compactCommandExcerpt,
@@ -7,6 +8,7 @@ import {
   truncateAtWordBoundary,
 } from "./excerpt.ts";
 import type { GraphStore } from "./graph-store.ts";
+import { assertSafeWriteContent } from "./security-guard.ts";
 import {
   ContextGraphError,
   type ClassifiedToolEvent,
@@ -65,6 +67,35 @@ export const MAX_TOOL_EVENTS_PER_BATCH = 2000 as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function validateAllowUntrustedContent(value: unknown): asserts value is boolean | undefined {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new ContextGraphError("'allowUntrustedContent' must be a boolean", "VALIDATION_ERROR", 400);
+  }
+}
+
+function normalizeToolEventArgs(
+  event: { args?: unknown },
+  field: string,
+  allowUntrustedContent?: boolean,
+): Record<string, unknown> | undefined {
+  let args: unknown;
+  try {
+    const raw = event.args;
+    if (raw === undefined) return undefined;
+    if (!isPlainObject(raw)) throw new TypeError();
+    const serialized = JSON.stringify(raw);
+    if (serialized === undefined) throw new TypeError();
+    args = JSON.parse(serialized) as unknown;
+  } catch {
+    throw new ContextGraphError(`${field} must be a JSON-serializable object`, "VALIDATION_ERROR", 400);
+  }
+  if (!isPlainObject(args)) {
+    assertSafeWriteContent({ args }, { allowUntrustedContent });
+    throw new ContextGraphError(`${field} must serialize to a JSON object`, "VALIDATION_ERROR", 400);
+  }
+  return args;
 }
 
 /**
@@ -126,13 +157,8 @@ export function validateToolEvents(raw: unknown): ToolTrajectoryEvent[] {
         400,
       );
     }
-    if (item.args !== undefined && !isPlainObject(item.args)) {
-      throw new ContextGraphError(
-        `events[${i}].args must be a plain object when provided`,
-        "VALIDATION_ERROR",
-        400,
-      );
-    }
+    // Transport callers share this detached snapshot with trajectory pruning.
+    const args = normalizeToolEventArgs(item, `events[${i}].args`);
     if (item.machineId !== undefined && typeof item.machineId !== "string") {
       throw new ContextGraphError(
         `events[${i}].machineId must be a string when provided`,
@@ -173,7 +199,7 @@ export function validateToolEvents(raw: unknown): ToolTrajectoryEvent[] {
       tool: item.tool,
       ok: item.ok,
       output: item.output,
-      ...(item.args !== undefined ? { args: item.args } : {}),
+      ...(args !== undefined ? { args } : {}),
       ...(item.machineId !== undefined ? { machineId: item.machineId } : {}),
       ...(item.scope !== undefined ? { scope: item.scope } : {}),
       ...(item.turn !== undefined ? { turn: item.turn } : {}),
@@ -204,6 +230,9 @@ export function validateIngestArtifactsOptions(
   }
 
   const nested = isPlainObject(raw.options) ? raw.options : {};
+  validateAllowUntrustedContent(raw.allowUntrustedContent);
+  validateAllowUntrustedContent(nested.allowUntrustedContent);
+  const allowUntrustedContent = raw.allowUntrustedContent ?? nested.allowUntrustedContent;
   const merged: Record<string, unknown> = {
     ...nested,
     ...(raw.scope !== undefined ? { scope: raw.scope } : {}),
@@ -218,6 +247,7 @@ export function validateIngestArtifactsOptions(
     ...(raw.autoCreate !== undefined ? { autoCreate: raw.autoCreate } : {}),
     ...(raw.graphName !== undefined ? { graphName: raw.graphName } : {}),
     ...(raw.responseMode !== undefined ? { responseMode: raw.responseMode } : {}),
+    ...(raw.viewerScopes !== undefined ? { viewerScopes: raw.viewerScopes } : {}),
   };
 
   if (merged.scope !== undefined && typeof merged.scope !== "string") {
@@ -293,6 +323,23 @@ export function validateIngestArtifactsOptions(
     );
   }
 
+  let viewerScopes: string[] | undefined;
+  if (merged.viewerScopes !== undefined) {
+    if (
+      !Array.isArray(merged.viewerScopes) ||
+      !merged.viewerScopes.every((scope) => typeof scope === "string")
+    ) {
+      throw new ContextGraphError(
+        "'viewerScopes' must be an array of strings",
+        "VALIDATION_ERROR",
+        400,
+      );
+    }
+    viewerScopes = merged.viewerScopes
+      .map((scope) => scope.trim())
+      .filter((scope) => scope.length > 0);
+  }
+
   return {
     ...(merged.scope !== undefined ? { scope: merged.scope } : {}),
     ...(merged.turn !== undefined ? { turn: merged.turn } : {}),
@@ -306,6 +353,8 @@ export function validateIngestArtifactsOptions(
     ...(merged.autoCreate !== undefined ? { autoCreate: merged.autoCreate } : {}),
     ...(normalizedGraphName !== undefined ? { graphName: normalizedGraphName } : {}),
     ...(merged.responseMode !== undefined ? { responseMode: merged.responseMode } : {}),
+    ...(allowUntrustedContent !== undefined ? { allowUntrustedContent } : {}),
+    ...(viewerScopes !== undefined ? { viewerScopes } : {}),
   };
 }
 
@@ -1232,7 +1281,9 @@ export function ingestToolArtifacts(
       store.getGraph(graphId);
     }
 
-    return ingestToolArtifactsInTx(store, graphId, events, opts);
+    return store.runWithScopedWrites({ viewerScopes: opts?.viewerScopes }, () =>
+      ingestToolArtifactsInTx(store, graphId, events, opts),
+    );
   });
 }
 
@@ -1242,8 +1293,15 @@ function ingestToolArtifactsInTx(
   events: readonly ToolTrajectoryEvent[],
   opts?: IngestArtifactsOptions,
 ): IngestArtifactsResult {
-  const existingNodes = store.listNodes(graphId);
-  const existingById = new Map<string, GraphNode>();
+  const allowUntrustedContent = opts?.allowUntrustedContent;
+  validateAllowUntrustedContent(allowUntrustedContent);
+  const viewerScopes = opts?.viewerScopes;
+  const addNodeOpts = { viewerScopes };
+  const existingNodes = store.listAllNodesRaw(graphId);
+  const policy = store.getAclPolicy();
+  const occupiedIds = new Set(existingNodes.map((node) => node.id));
+  const visibleNodes = existingNodes.filter((node) => isNodeVisibleToScopes(node, viewerScopes, policy));
+  const visibleById = new Map<string, GraphNode>(visibleNodes.map((node) => [node.id, node]));
   const activeByResourceKey = new Map<string, GraphNode[]>();
   const activeFileSubNodesByScope = new Map<string, Set<string>>();
   const activeFileErrorsByScope = new Map<string, Set<string>>();
@@ -1251,7 +1309,7 @@ function ingestToolArtifactsInTx(
   const editedFileScopeKeys = new Set<string>();
   const recentEditedFileNodeIds: string[] = [];
 
-  const maxExistingTurn = existingNodes.reduce((m, n) => Math.max(m, n.turn), 0);
+  const maxExistingTurn = visibleNodes.reduce((m, n) => Math.max(m, n.turn), 0);
 
   const registerActiveNode = (node: GraphNode) => {
     if (node.status !== "active") return;
@@ -1302,10 +1360,7 @@ function ingestToolArtifactsInTx(
     }
   };
 
-  for (const n of existingNodes) {
-    existingById.set(n.id, n);
-    registerActiveNode(n);
-  }
+  for (const node of visibleNodes) registerActiveNode(node);
 
   const defaultScope = opts?.scope?.trim() || "global";
   const defaultTurn =
@@ -1326,16 +1381,14 @@ function ingestToolArtifactsInTx(
   const supersededSet = new Set<string>();
   let skippedCount = 0;
 
-  const markNodeSupersededInCache = (oldId: string) => {
+  const recordSupersession = (oldId: string, successorId: string) => {
+    const current = store.getNodeRaw(graphId, oldId);
+    if (current.status !== "superseded" || current.supersededBy !== successorId) return;
     supersededSet.add(oldId);
-    const oldNode = existingById.get(oldId);
-    if (oldNode?.resourceKey) {
-      const list = activeByResourceKey.get(oldNode.resourceKey);
-      if (list) {
-        const filtered = list.filter((x) => x.id !== oldId);
-        if (filtered.length > 0) activeByResourceKey.set(oldNode.resourceKey, filtered);
-        else activeByResourceKey.delete(oldNode.resourceKey);
-      }
+    if (current.resourceKey) {
+      const remaining = (activeByResourceKey.get(current.resourceKey) ?? []).filter((node) => node.id !== oldId);
+      if (remaining.length > 0) activeByResourceKey.set(current.resourceKey, remaining);
+      else activeByResourceKey.delete(current.resourceKey);
     }
     const idx = recentEditedFileNodeIds.indexOf(oldId);
     if (idx >= 0) recentEditedFileNodeIds.splice(idx, 1);
@@ -1351,42 +1404,84 @@ function ingestToolArtifactsInTx(
   ) => {
     for (const targetId of Array.from(targetIds)) {
       if (targetId === newNodeId) continue;
+      const targetNode = visibleById.get(targetId);
+      if (targetNode?.authority === "human_pinned" || targetNode?.authority === "kb_verified") {
+        const edge = store.addEdge(graphId, {
+          sourceId: newNodeId,
+          targetId,
+          kind: "conflicts_with",
+          metadata: {
+            reason: "authority_guard",
+            existingAuthority: targetNode.authority,
+            incomingAuthority: "agent_proposal",
+            fileScopeKey,
+          },
+        }, addNodeOpts);
+        addedEdges.push(edge);
+        continue;
+      }
       const edge = store.addEdge(graphId, {
         sourceId: newNodeId,
         targetId,
         kind: "supersedes",
         metadata: { reason, fileScopeKey },
-      });
+      }, addNodeOpts);
       addedEdges.push(edge);
-      markNodeSupersededInCache(targetId);
+      recordSupersession(targetId, newNodeId);
     }
   };
 
   for (const rawEvent of events) {
-    const effectiveEvent: ToolTrajectoryEvent =
-      opts?.machineId && !rawEvent.machineId
-        ? { ...rawEvent, machineId: opts.machineId }
-        : rawEvent;
+    // Direct callers can supply accessors or toJSON hooks. Use only the detached
+    // args snapshot below. Transport-validated args already contain plain JSON.
+    const args = normalizeToolEventArgs(rawEvent, "args", allowUntrustedContent);
+    const effectiveEvent: ToolTrajectoryEvent = {
+      args,
+      callId: rawEvent.callId,
+      tool: rawEvent.tool,
+      ok: rawEvent.ok,
+      output: rawEvent.output,
+      seq: rawEvent.seq,
+      turn: rawEvent.turn,
+      machineId: rawEvent.machineId || opts?.machineId,
+      scope: rawEvent.scope,
+    };
+    const securityGuard = assertSafeWriteContent(
+      { output: effectiveEvent.output, args },
+      { allowUntrustedContent },
+    );
     const c = classifyToolEvent(effectiveEvent);
     if (c.family === "other" || !c.resourceKey) {
       skippedCount++;
       continue;
     }
 
-    const nodeId = buildDeterministicEventNodeId(graphId, c);
-    if (existingById.has(nodeId)) {
+    const eventId = buildDeterministicEventNodeId(graphId, c);
+    let nodeId = eventId;
+    // A hidden row can reserve an ID without counting as an ingested event in this view.
+    for (let collision = 1; occupiedIds.has(nodeId) && !visibleById.has(nodeId); collision++) {
+      nodeId = deterministicId("art", `${eventId}:${collision}`);
+    }
+    if (visibleById.has(nodeId)) {
       skippedCount++;
       continue;
     }
 
+    const securityMetadata = securityGuard ? { securityGuard } : {};
     const turn =
       typeof effectiveEvent.turn === "number" && effectiveEvent.turn >= 1
         ? Math.floor(effectiveEvent.turn)
         : defaultTurn;
     const scope = effectiveEvent.scope?.trim() || defaultScope;
 
-    // Record prior active nodes sharing the exact resourceKey (store.addNode will auto-supersede them)
-    const priorSameKey = (activeByResourceKey.get(c.resourceKey) ?? []).map((n) => n.id);
+    const priorSameKey = activeByResourceKey.get(c.resourceKey) ?? [];
+    const recordAddedNode = (node: GraphNode) => {
+      for (const prior of priorSameKey) recordSupersession(prior.id, node.id);
+      occupiedIds.add(node.id);
+      visibleById.set(node.id, node);
+      registerActiveNode(node);
+      addedNodes.push(node);
+    };
 
     if (c.family === "file" && c.fileScopeKey && c.fileOpKind && c.path) {
       const scopeKey = c.fileScopeKey;
@@ -1415,7 +1510,9 @@ function ingestToolArtifactsInTx(
           stub,
           resourceKey: c.resourceKey,
           dependsOn,
+          allowUntrustedContent,
           metadata: {
+            ...securityMetadata,
             artifactFamily: "file_error",
             fileOpKind: c.fileOpKind,
             fileScopeKey: scopeKey,
@@ -1425,12 +1522,9 @@ function ingestToolArtifactsInTx(
             ok: false,
             callId: effectiveEvent.callId,
           },
-        });
+        }, addNodeOpts);
 
-        for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-        existingById.set(node.id, node);
-        registerActiveNode(node);
-        addedNodes.push(node);
+        recordAddedNode(node);
         continue;
       }
 
@@ -1438,15 +1532,13 @@ function ingestToolArtifactsInTx(
       //    and accumulates chained partial edits across rounds without wiping prior edits!
       if (c.fileOpKind === "partial_edit") {
         let priorPairs: EditReplacementPair[] = [];
-        if (priorSameKey.length > 0) {
-          const latestPriorId = priorSameKey[priorSameKey.length - 1]!;
-          const latestPriorNode = existingById.get(latestPriorId);
-          if (latestPriorNode) {
-            if (Array.isArray(latestPriorNode.metadata.editPairs)) {
-              priorPairs = normalizeStoredEditPairs(latestPriorNode.metadata.editPairs);
-            } else {
-              priorPairs = extractPairsFromDiffText(latestPriorNode.content);
-            }
+        const latestPriorNode = priorSameKey.at(-1);
+        // A public artifact can inherit edit history from public nodes.
+        if (latestPriorNode && latestPriorNode.aclScopes.length === 0) {
+          if (Array.isArray(latestPriorNode.metadata.editPairs)) {
+            priorPairs = normalizeStoredEditPairs(latestPriorNode.metadata.editPairs);
+          } else {
+            priorPairs = extractPairsFromDiffText(latestPriorNode.content);
           }
         }
         const incomingPairs =
@@ -1485,7 +1577,9 @@ function ingestToolArtifactsInTx(
           stub,
           resourceKey: c.resourceKey,
           dependsOn,
+          allowUntrustedContent,
           metadata: {
+            ...securityMetadata,
             artifactFamily: "file",
             fileOpKind: "partial_edit",
             fileScopeKey: scopeKey,
@@ -1497,12 +1591,9 @@ function ingestToolArtifactsInTx(
             ok: true,
             callId: effectiveEvent.callId,
           },
-        });
+        }, addNodeOpts);
 
-        for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-        existingById.set(node.id, node);
-        registerActiveNode(node);
-        addedNodes.push(node);
+        recordAddedNode(node);
 
         // Successful edit resolves any active file_err on this scope
         const priorErrs = activeFileErrorsByScope.get(scopeKey);
@@ -1532,7 +1623,9 @@ function ingestToolArtifactsInTx(
           summary,
           stub,
           resourceKey: c.resourceKey,
+          allowUntrustedContent,
           metadata: {
+            ...securityMetadata,
             artifactFamily: "file",
             fileOpKind: "ranged_read",
             fileScopeKey: scopeKey,
@@ -1545,12 +1638,9 @@ function ingestToolArtifactsInTx(
             ok: true,
             callId: effectiveEvent.callId,
           },
-        });
+        }, addNodeOpts);
 
-        for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-        existingById.set(node.id, node);
-        registerActiveNode(node);
-        addedNodes.push(node);
+        recordAddedNode(node);
         continue;
       }
 
@@ -1593,7 +1683,9 @@ function ingestToolArtifactsInTx(
         summary,
         stub,
         resourceKey: c.resourceKey,
+        allowUntrustedContent,
         metadata: {
+          ...securityMetadata,
           artifactFamily: "file",
           fileOpKind: c.fileOpKind,
           fileScopeKey: scopeKey,
@@ -1604,12 +1696,11 @@ function ingestToolArtifactsInTx(
           ok: true,
           callId: effectiveEvent.callId,
         },
-      });
+      }, addNodeOpts);
 
-      for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-      existingById.set(node.id, node);
+      recordAddedNode(node);
 
-      // Server-native cross-compaction cleanup: supersede any prior active #edit & #range=... sub-nodes
+      // Reconcile prior active #edit and #range=... sub-nodes with the full snapshot.
       const subNodes = activeFileSubNodesByScope.get(scopeKey);
       if (subNodes && subNodes.size > 0) {
         supersedeIdsByEdge(node.id, subNodes, "full_snapshot_supersedes_subnode", scopeKey);
@@ -1621,8 +1712,6 @@ function ingestToolArtifactsInTx(
         }
       }
 
-      registerActiveNode(node);
-      addedNodes.push(node);
       continue;
     }
 
@@ -1690,7 +1779,9 @@ function ingestToolArtifactsInTx(
         stub,
         resourceKey: c.resourceKey,
         dependsOn: dependsOn && dependsOn.length > 0 ? dependsOn : undefined,
+        allowUntrustedContent,
         metadata: {
+          ...securityMetadata,
           artifactFamily: "command",
           unresolvedFailure: !ok,
           command: c.command,
@@ -1700,12 +1791,9 @@ function ingestToolArtifactsInTx(
           ok,
           callId: effectiveEvent.callId,
         },
-      });
+      }, addNodeOpts);
 
-      for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-      existingById.set(node.id, node);
-      registerActiveNode(node);
-      addedNodes.push(node);
+      recordAddedNode(node);
       continue;
     }
 
@@ -1728,24 +1816,26 @@ function ingestToolArtifactsInTx(
         summary,
         stub,
         resourceKey: c.resourceKey,
+        allowUntrustedContent,
         metadata: {
+          ...securityMetadata,
           artifactFamily: "search",
           searchKey: c.searchKey,
           tool: effectiveEvent.tool,
           ok: effectiveEvent.ok,
           callId: effectiveEvent.callId,
         },
-      });
+      }, addNodeOpts);
 
-      for (const pid of priorSameKey) markNodeSupersededInCache(pid);
-      existingById.set(node.id, node);
-      registerActiveNode(node);
-      addedNodes.push(node);
+      recordAddedNode(node);
     }
   }
 
   // Compute live summary from active state
-  const finalActiveNodes = store.listNodes(graphId, { status: "active" });
+  const finalActiveNodes = store.listNodes(graphId, {
+    status: "active",
+    ...(viewerScopes !== undefined ? { viewerScopes } : {}),
+  });
   const activeScopeSet = new Set<string>();
   const unresolvedFailureNodeIds: string[] = [];
   for (const n of finalActiveNodes) {

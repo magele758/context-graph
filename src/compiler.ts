@@ -1,4 +1,10 @@
 import {
+  compareTimestamps,
+  hasPrivateOrDeniedScope,
+  isNodeVisibleToScopes,
+  isValidIsoTimestamp,
+} from "./acl.ts";
+import {
   extractPairsFromDiffText,
   formatEditPairsAsDiff,
 } from "./artifact-engine.ts";
@@ -10,7 +16,7 @@ import {
   stripRegexLinear,
   truncateAtWordBoundary,
 } from "./excerpt.ts";
-import { isNodeVisibleToScopes, type GraphStore } from "./graph-store.ts";
+import { frozenRevisionTargetFromRender, type GraphStore } from "./graph-store.ts";
 import {
   ContextGraphError,
   type AgentLoopCompatibleMessage,
@@ -65,60 +71,6 @@ const EDGE_REVERSE_WEIGHT: Record<string, number> = {
   conflicts_with: 0.65,
 };
 
-const ISO_TIMESTAMP_RE =
-  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-](\d{2}):(\d{2})))?$/;
-const NAIVE_ISO_DATETIME_RE =
-  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
-
-function isValidIsoTimestamp(value: string): boolean {
-  const match = ISO_TIMESTAMP_RE.exec(value);
-  if (!match) return false;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-  const cal = new Date(0);
-  cal.setUTCFullYear(year, month - 1, day);
-  cal.setUTCHours(0, 0, 0, 0);
-  if (
-    cal.getUTCFullYear() !== year ||
-    cal.getUTCMonth() !== month - 1 ||
-    cal.getUTCDate() !== day
-  ) {
-    return false;
-  }
-  if (match[4] !== undefined) {
-    const hour = Number(match[4]);
-    const minute = Number(match[5]);
-    const second = match[6] !== undefined ? Number(match[6]) : 0;
-    if (hour > 23 || minute > 59 || second > 59) return false;
-    if (match[9] !== undefined) {
-      const tzHour = Number(match[9]);
-      const tzMinute = Number(match[10]);
-      if (tzHour > 23 || tzMinute > 59) return false;
-    }
-  }
-  return Number.isFinite(parseTimestampMs(value));
-}
-
-function parseTimestampMs(value: string): number {
-  const trimmed = value.trim();
-  const normalized = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
-  if (NAIVE_ISO_DATETIME_RE.test(normalized)) {
-    return Date.parse(`${normalized}Z`);
-  }
-  return Date.parse(normalized);
-}
-
-function compareTimestamps(a: string, b: string): number {
-  const msA = parseTimestampMs(a);
-  const msB = parseTimestampMs(b);
-  if (Number.isFinite(msA) && Number.isFinite(msB)) {
-    return msA - msB;
-  }
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 /**
  * Evaluates bi-temporal half-open window membership for a node:
  *   valid time:    [validFrom, validTo)
@@ -143,6 +95,42 @@ export function isNodeInTemporalWindow(
     if (!recordedBy || !invalidatedAfter) return false;
   }
   return true;
+}
+
+function isLiveTtlExpired(
+  node: Pick<GraphNode, "status" | "validTo">,
+  liveNow: string | undefined,
+): boolean {
+  return (
+    liveNow !== undefined &&
+    node.status === "active" &&
+    node.validTo !== null &&
+    compareTimestamps(node.validTo, liveNow) <= 0
+  );
+}
+
+function isFrozenNodeLiveExpired(
+  node: GraphNode,
+  nodeById: ReadonlyMap<string, GraphNode>,
+  liveNow: string | undefined,
+): boolean {
+  if (liveNow === undefined || node.validTo === null) return false;
+  if (compareTimestamps(node.validTo, liveNow) > 0) return false;
+  if (node.status === "active") return true;
+  if (node.status === "superseded") {
+    // Permanent Zone 1 nodes frozen before supersession have valid_to stamped by supersession itself
+    // (srcRow.valid_from in addEdgeInternal, or now == invalidated_at in resolveConflict).
+    const successor = node.supersededBy ? nodeById.get(node.supersededBy) : undefined;
+    const stampedBySupersession =
+      (successor !== undefined && compareTimestamps(node.validTo, successor.validFrom) === 0) ||
+      (node.invalidatedAt !== null && compareTimestamps(node.validTo, node.invalidatedAt) === 0);
+    return !stampedBySupersession;
+  }
+  if (node.status === "retracted") {
+    // Permanent Zone 1 nodes frozen before retraction have valid_to = COALESCE(valid_to, now) == invalidated_at.
+    return node.invalidatedAt === null || compareTimestamps(node.validTo, node.invalidatedAt) !== 0;
+  }
+  return false;
 }
 
 function isZone1Tier(tier: GraphNode["tier"]): boolean {
@@ -203,11 +191,6 @@ interface PlannedZone1Block {
   emitEntry: boolean;
 }
 
-function frozenRevisionTargetFromRender(text: string): string | null {
-  const match = /^<revision of="([^"]+)"/.exec(text);
-  return match?.[1] ?? null;
-}
-
 function frozenRevisionTargetId(
   node: GraphNode,
   edges: readonly GraphEdge[],
@@ -237,6 +220,7 @@ function planZone1Blocks(args: {
   zone1Cap: number;
   maxTokens: number;
   useFrozenPrefix: boolean;
+  liveNow?: string;
   render: (node: GraphNode, lod: LodLevel) => { text: string; tokens: number };
 }): {
   blocks: PlannedZone1Block[];
@@ -247,12 +231,15 @@ function planZone1Blocks(args: {
   const frozenById = new Map<string, GraphNode>();
   let frozenSpine: GraphNode[] = [];
   if (args.useFrozenPrefix) {
+    const nodeById = new Map<string, GraphNode>();
+    for (const n of args.nodes) nodeById.set(n.id, n);
     const frozenCandidates = args.nodes
       .filter(
         (n) =>
           isZone1Tier(n.tier) &&
           typeof n.frozenRender === "string" &&
-          n.frozenRender.length > 0,
+          n.frozenRender.length > 0 &&
+          !isFrozenNodeLiveExpired(n, nodeById, args.liveNow),
       )
       .sort((a, b) => a.seq - b.seq);
     const pending = new Set(frozenCandidates);
@@ -350,7 +337,8 @@ function planZone1Blocks(args: {
       placement: revOf ? "outside" : "inside",
       emitEntry: true,
     });
-    if (args.useFrozenPrefix && !node.frozenRender) {
+    // Temporary Zone 1 nodes (explicit validTo/TTL) must never freeze into immutable prefix.
+    if (args.useFrozenPrefix && !node.frozenRender && node.validTo === null) {
       freezeWrites.push({ id: node.id, text: renderedText });
     }
   }
@@ -1810,7 +1798,8 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
   const validatedOpts = validateCompileOptions(rawCompileOpts);
   const effectiveOptions: CompileOptions = { ...validatedOpts, graphId };
 
-  const snapshot = store.getGraphSnapshot(effectiveOptions.graphId);
+  const snapshot = store.getRawGraphSnapshot(effectiveOptions.graphId);
+  const aclPolicy = store.getAclPolicy();
   const { graph, nodes, edges } = snapshot;
 
   const focusQuery = effectiveOptions.focusQuery?.trim() ?? "";
@@ -1828,11 +1817,11 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
   const pprAlpha = effectiveOptions.pprAlpha ?? 0.85;
   const pprIterations = effectiveOptions.pprIterations ?? 20;
   const viewerScopes = effectiveOptions.viewerScopes;
-  const isScopedView = viewerScopes !== undefined && !viewerScopes.includes("*");
   const asOfValidTime = effectiveOptions.asOfValidTime;
   const asOfRecordedTime = effectiveOptions.asOfRecordedTime;
   const hasRecordedTime = asOfRecordedTime !== undefined;
   const hasTemporalFilter = asOfValidTime !== undefined || hasRecordedTime;
+  const liveNow = hasTemporalFilter ? undefined : new Date().toISOString();
 
   // Step 1 (Pre-PPR): Enforce viewerScopes ACL gate first so restricted nodes
   // never influence temporal classification, forward resolution, PPR, or Zone 1.
@@ -1842,7 +1831,7 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
   const provisionalActive: GraphNode[] = [];
 
   for (const n of nodes) {
-    if (!isNodeVisibleToScopes(n, viewerScopes)) {
+    if (!isNodeVisibleToScopes(n, viewerScopes, aclPolicy)) {
       continue;
     }
     visibleNodes.push(n);
@@ -1857,7 +1846,7 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
         continue;
       }
       provisionalActive.push(n);
-    } else if (n.status === "active") {
+    } else if (n.status === "active" && !isLiveTtlExpired(n, liveNow)) {
       provisionalActive.push(n);
     }
   }
@@ -1915,7 +1904,10 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
       continue;
     }
 
-    if (hasTemporalFilter && !isNodeInTemporalWindow(n, asOfValidTime, asOfRecordedTime)) {
+    if (
+      (hasTemporalFilter && !isNodeInTemporalWindow(n, asOfValidTime, asOfRecordedTime)) ||
+      isLiveTtlExpired(n, liveNow)
+    ) {
       temporalFilteredCount++;
       excludedNodes.push({
         id: n.id,
@@ -1951,6 +1943,12 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
       });
     }
   }
+
+  const hasProtectedPrivateNodes = nodes.some((n) => hasPrivateOrDeniedScope(n, aclPolicy));
+  const isScopedView =
+    (viewerScopes !== undefined && !viewerScopes.includes("*")) ||
+    aclFilteredCount > 0 ||
+    hasProtectedPrivateNodes;
 
   // Partition active nodes into Zone 1 (Stable Prefix Spine) and Zone 2 (Working Subgraph)
   const zone1Candidates: GraphNode[] = [];
@@ -2265,6 +2263,7 @@ export function compileContext(store: GraphStore, options: CompileOptions): Comp
     zone1Cap,
     maxTokens,
     useFrozenPrefix: !hasTemporalFilter && !isScopedView,
+    liveNow,
     render: getRendered,
   });
   zone1Blocks = zone1Plan.blocks;

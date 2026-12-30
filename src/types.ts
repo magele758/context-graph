@@ -161,6 +161,9 @@ export interface AddNodeInput {
   validFrom?: string;
   validTo?: string | null;
   evidenceRefs?: EvidenceRef[];
+  ttlSeconds?: number;
+  ttlDays?: number;
+  allowUntrustedContent?: boolean;
 }
 
 export interface ExpandedNode {
@@ -169,6 +172,10 @@ export interface ExpandedNode {
   version: number;
   status: NodeStatus;
   resourceKey: string | null;
+}
+
+export interface ExpandNodeOptions {
+  viewerScopes?: string[];
 }
 
 export interface UpdateNodePatch {
@@ -180,6 +187,15 @@ export interface UpdateNodePatch {
   salience?: number;
   status?: NodeStatus;
   metadata?: Record<string, unknown>;
+  allowUntrustedContent?: boolean;
+}
+
+export interface ListNodesFilter {
+  status?: NodeStatus;
+  kind?: NodeKind;
+  scope?: string;
+  resourceKey?: string;
+  viewerScopes?: string[];
 }
 
 export interface GraphEdge {
@@ -200,6 +216,11 @@ export interface AddEdgeInput {
   kind: EdgeKind;
   weight?: number;
   metadata?: Record<string, unknown>;
+}
+
+export interface ListEdgesFilter {
+  kind?: EdgeKind;
+  viewerScopes?: string[];
 }
 
 export interface IngestArtifactInput {
@@ -267,6 +288,7 @@ export interface IngestTurnInput {
   rawMessages?: RawTurnMessage[];
   retractNodeIds?: string[];
   retractScopes?: string[];
+  allowUntrustedContent?: boolean;
 }
 
 export interface IngestTurnResult {
@@ -290,11 +312,24 @@ export interface GraphStats {
   activeFullTokens: number;
 }
 
+export interface GraphStatsOptions {
+  viewerScopes?: string[];
+}
+
 export interface GraphSnapshot {
   graph: GraphRecord;
   stats: GraphStats;
   nodes: GraphNode[];
   edges: GraphEdge[];
+}
+
+export interface GraphSnapshotOptions {
+  viewerScopes?: string[];
+}
+
+export interface ToMermaidOptions {
+  includeInactive?: boolean;
+  viewerScopes?: string[];
 }
 
 export interface ChatMessage {
@@ -546,6 +581,8 @@ export interface IngestArtifactsOptions {
   autoCreate?: boolean;
   graphName?: string;
   responseMode?: IngestResponseMode;
+  allowUntrustedContent?: boolean;
+  viewerScopes?: string[];
 }
 
 export interface IngestArtifactsResult {

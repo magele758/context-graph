@@ -635,8 +635,9 @@ describe("MCP JSON-RPC 2.0 Server & Stdio Transport", () => {
       jsonrpc: "2.0",
       id: 2,
       method: "tools/list",
-    }) as { result: { tools: typeof MCP_TOOLS } };
-    assert.equal(listResp.result.tools.length, 8);
+    }) as { result: { tools: typeof MCP_TOOLS; nextCursor?: string } };
+    assert.equal(listResp.result.tools.length, 13);
+    assert.equal(listResp.result.nextCursor, undefined);
     const names = listResp.result.tools.map((t) => t.name);
     assert.deepEqual(names, [
       "cg_create_graph",
@@ -647,6 +648,11 @@ describe("MCP JSON-RPC 2.0 Server & Stdio Transport", () => {
       "cg_compile_context",
       "cg_export_mermaid",
       "cg_expand_node",
+      "cg_resolve_conflict",
+      "cg_fork_graph",
+      "cg_merge_graph",
+      "cg_query_timeline",
+      "cg_export_knowledge_bundle",
     ]);
     store.close();
   });
@@ -1094,7 +1100,7 @@ describe("Bearer Auth, Fail-Closed Protection & Streamable HTTP /mcp", () => {
       assert.equal(notifRes.status, 202);
       assert.equal(await notifRes.text(), "");
 
-      // 3. POST /mcp tools/list -> 200 with all 8 tools
+      // 3. POST /mcp tools/list -> 200 with all 13 tools
       const listRes = await fetch(`${bound.url}/mcp`, {
         method: "POST",
         headers: sessionHeaders,
@@ -1106,9 +1112,10 @@ describe("Bearer Auth, Fail-Closed Protection & Streamable HTTP /mcp", () => {
       });
       assert.equal(listRes.status, 200);
       const listBody = (await listRes.json()) as {
-        result: { tools: Array<{ name: string }> };
+        result: { tools: Array<{ name: string }>; nextCursor?: string };
       };
-      assert.equal(listBody.result.tools.length, 8);
+      assert.equal(listBody.result.tools.length, 13);
+      assert.equal(listBody.result.nextCursor, undefined);
       assert.ok(listBody.result.tools.some((t) => t.name === "cg_create_graph"));
       assert.ok(listBody.result.tools.some((t) => t.name === "cg_ingest_turn"));
       assert.ok(listBody.result.tools.some((t) => t.name === "cg_ingest_artifacts"));
@@ -2018,11 +2025,13 @@ describe("v0.2 HTTP /ingest-artifacts, Compile Formats & MCP Tool Annotations E2
       const listBody = (await listRes.json()) as {
         result: {
           tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>;
+          nextCursor?: string;
         };
       };
 
       const tools = listBody.result.tools;
-      assert.equal(tools.length, 8);
+      assert.equal(tools.length, 13);
+      assert.equal(listBody.result.nextCursor, undefined);
       const byName = new Map(tools.map((t) => [t.name, t]));
       assert.ok(byName.has("cg_ingest_artifacts"));
 
@@ -2035,6 +2044,11 @@ describe("v0.2 HTTP /ingest-artifacts, Compile Formats & MCP Tool Annotations E2
       assert.equal(byName.get("cg_compile_context")?.annotations?.readOnlyHint, true);
       assert.equal(byName.get("cg_export_mermaid")?.annotations?.readOnlyHint, true);
       assert.equal(byName.get("cg_expand_node")?.annotations?.readOnlyHint, true);
+      assert.equal(byName.get("cg_resolve_conflict")?.annotations?.readOnlyHint, false);
+      assert.equal(byName.get("cg_fork_graph")?.annotations?.readOnlyHint, false);
+      assert.equal(byName.get("cg_merge_graph")?.annotations?.readOnlyHint, false);
+      assert.equal(byName.get("cg_query_timeline")?.annotations?.readOnlyHint, true);
+      assert.equal(byName.get("cg_export_knowledge_bundle")?.annotations?.readOnlyHint, true);
 
       // End-to-end tools/call workflow with cg_ingest_artifacts + compact_markdown compile
       const createRes = await fetch(`${bound.url}/mcp`, {
@@ -4888,9 +4902,9 @@ describe("v0.2.7 Semicolon Clause Splitting, Chinese Quote Normalization & Corre
       assert.equal(compileRes.status, 200);
       const compileBody = (await compileRes.json()) as { promptText: string };
       assert.ok(compileBody.promptText.includes("Noura"));
-      assert.ok(compileBody.promptText.includes("80"));
+      assert.match(compileBody.promptText, /预算为\s*80(?!\d)/);
       assert.ok(!compileBody.promptText.includes("Iris"));
-      assert.ok(!compileBody.promptText.includes("73"));
+      assert.ok(!/预算为\s*73(?!\d)/.test(compileBody.promptText));
 
       // 2. MCP cg_ingest_turn end-to-end
       const mcp = new ContextGraphMcpSession(app.store);

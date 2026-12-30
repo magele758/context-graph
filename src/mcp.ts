@@ -5,8 +5,9 @@ import {
   validateIngestArtifactsOptions,
   validateToolEvents,
 } from "./artifact-engine.ts";
+import { canonicalizeIsoTimestamp, isNodeVisibleToScopes, validateTtlOptions } from "./acl.ts";
 import { compileContext, validateCompileOptions } from "./compiler.ts";
-import { GraphStore, isNodeVisibleToScopes } from "./graph-store.ts";
+import { GraphStore } from "./graph-store.ts";
 import {
   ConflictError,
   ContextGraphError,
@@ -14,11 +15,11 @@ import {
   EVIDENCE_REF_KINDS,
   NODE_AUTHORITIES,
   NODE_KINDS,
-  NotFoundError,
   type AddEdgeInput,
   type AddNodeInput,
   type CreateGraphInput,
   type EvidenceRef,
+  type ExpandNodeOptions,
   type GraphNode,
   type IngestTurnInput,
   type KnowledgeBundleOptions,
@@ -49,15 +50,11 @@ export interface JsonRpcResponse {
   };
 }
 
-/** tools/list page 1 is the pre-v0.3 surface; v0.3 tools follow `nextCursor`. */
-const CORE_TOOL_COUNT = 8;
-const V03_TOOLS_CURSOR = "v0.3";
-
 const VIEWER_SCOPES_SCHEMA = {
   type: "array",
   items: { type: "string" },
   description:
-    "Only public nodes and nodes sharing one of these ACL scopes are visible ('*' sees all). Omit to disable filtering.",
+    "Only public nodes and nodes sharing one of these ACL scopes are visible ('*' sees all). Standard domain scopes are coding:<repo>, ops:fleet and personal:private; prefix wildcards like coding:* match a whole domain. personal:private nodes stay hidden unless their exact scope is requested here (or '*' is granted), and are always blocked in strict coding-agent mode.",
 } as const;
 
 export const MCP_TOOLS = [
@@ -86,6 +83,7 @@ export const MCP_TOOLS = [
       type: "object",
       properties: {
         graphId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
         id: { type: "string" },
         turn: { type: "integer" },
         kind: { type: "string", enum: [...NODE_KINDS] },
@@ -120,6 +118,12 @@ export const MCP_TOOLS = [
         },
         validFrom: { type: "string", description: "ISO date, or datetime with timezone." },
         validTo: { type: ["string", "null"], description: "Exclusive end of validity." },
+        ttlSeconds: { type: "number", description: "Expire the node this many seconds after validFrom." },
+        ttlDays: { type: "number", description: "Expire the node this many days after validFrom (mutually exclusive with ttlSeconds)." },
+        allowUntrustedContent: {
+          type: "boolean",
+          description: "Store prompt-injection-like content as untrusted metadata instead of rejecting it. Plaintext secrets are always rejected.",
+        },
         evidenceRefs: {
           type: "array",
           items: {
@@ -146,6 +150,7 @@ export const MCP_TOOLS = [
       type: "object",
       properties: {
         graphId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
         sourceId: { type: "string" },
         targetId: { type: "string" },
         kind: { type: "string", enum: [...EDGE_KINDS] },
@@ -163,6 +168,7 @@ export const MCP_TOOLS = [
       type: "object",
       properties: {
         graphId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
         turn: { type: "integer" },
         scope: { type: "string" },
         system: { type: "string" },
@@ -185,6 +191,10 @@ export const MCP_TOOLS = [
         },
         retractNodeIds: { type: "array", items: { type: "string" } },
         retractScopes: { type: "array", items: { type: "string" } },
+        allowUntrustedContent: {
+          type: "boolean",
+          description: "Store prompt-injection-like content as untrusted metadata instead of rejecting it. Plaintext secrets are always rejected.",
+        },
       },
       required: ["graphId"],
     },
@@ -198,6 +208,7 @@ export const MCP_TOOLS = [
       type: "object",
       properties: {
         graphId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
         events: {
           type: "array",
           items: {
@@ -227,6 +238,10 @@ export const MCP_TOOLS = [
         prune: { type: "boolean" },
         compile: { type: "boolean" },
         compileOptions: { type: "object" },
+        allowUntrustedContent: {
+          type: "boolean",
+          description: "Store prompt-injection-like content as untrusted metadata instead of rejecting it. Plaintext secrets are always rejected.",
+        },
       },
       required: ["graphId", "events"],
     },
@@ -269,6 +284,7 @@ export const MCP_TOOLS = [
       properties: {
         graphId: { type: "string" },
         includeInactive: { type: "boolean" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
       },
       required: ["graphId"],
     },
@@ -299,6 +315,7 @@ export const MCP_TOOLS = [
         graphId: { type: "string" },
         winnerNodeId: { type: "string" },
         loserNodeId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
       },
       required: ["graphId", "winnerNodeId", "loserNodeId"],
     },
@@ -395,6 +412,11 @@ function optionalString(field: string, value: unknown): string | undefined {
   return value;
 }
 
+function optionalBoolean(field: string, value: unknown): boolean | undefined {
+  if (value !== undefined && typeof value !== "boolean") throw invalid(`'${field}' must be a boolean`);
+  return value;
+}
+
 function validateEvidenceRefs(raw: unknown): EvidenceRef[] {
   if (!Array.isArray(raw)) {
     throw invalid("'evidenceRefs' must be an array");
@@ -405,7 +427,7 @@ function validateEvidenceRefs(raw: unknown): EvidenceRef[] {
       throw invalid("Each evidenceRefs item must be an object");
     }
     if (typeof item.kind !== "string" || !(EVIDENCE_REF_KINDS as readonly string[]).includes(item.kind)) {
-      throw invalid(`Invalid evidenceRefs.kind '${String(item.kind)}'`);
+      throw invalid(`Invalid 'evidenceRefs.kind'; expected one of: ${EVIDENCE_REF_KINDS.join(", ")}`);
     }
     const parsed: EvidenceRef = {
       kind: item.kind as EvidenceRef["kind"],
@@ -424,23 +446,10 @@ function validateEvidenceRefs(raw: unknown): EvidenceRef[] {
   return refs;
 }
 
-const NAIVE_ISO_DATETIME_RE =
-  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
-
 /** Persist and query timestamps in UTC so equivalent offsets compare as the same instant. */
 function canonicalTimestamp(field: string, value: unknown): string | undefined {
   if (value === undefined) return undefined;
-  try {
-    const { asOfValidTime } = validateCompileOptions({ asOfValidTime: value });
-    const trimmed = asOfValidTime!;
-    const normalized = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
-    const instant = NAIVE_ISO_DATETIME_RE.test(normalized)
-      ? new Date(`${normalized}Z`)
-      : new Date(normalized);
-    return instant.toISOString();
-  } catch {
-    throw invalid(`'${field}' must be an ISO date, or datetime with timezone`);
-  }
+  return canonicalizeIsoTimestamp(value, field);
 }
 
 function viewerScopesArg(value: unknown): string[] | undefined {
@@ -472,6 +481,8 @@ function toAddNodeInput(args: Record<string, unknown>): AddNodeInput {
       ? undefined
       : requireNonEmptyString(args.expectedParentNodeId, "expectedParentNodeId");
   const id = args.id === undefined ? undefined : requireNonEmptyString(args.id, "id");
+  optionalBoolean("allowUntrustedContent", args.allowUntrustedContent);
+  validateTtlOptions(args.ttlSeconds, args.ttlDays);
   return {
     ...args,
     ...(id !== undefined ? { id } : {}),
@@ -489,9 +500,18 @@ function withoutEmbedding({ embedding: _embedding, ...node }: GraphNode) {
 
 export class ContextGraphMcpSession {
   readonly store: GraphStore;
+  private readonly scopeWrites: boolean;
 
-  constructor(store: GraphStore) {
+  constructor(store: GraphStore, options?: { scopeWrites?: boolean }) {
     this.store = store;
+    this.scopeWrites = options?.scopeWrites !== false;
+  }
+
+  private scopedWrite<T>(args: Record<string, unknown>, write: (opts?: ExpandNodeOptions) => T): T {
+    const viewerScopes = viewerScopesArg(args.viewerScopes);
+    if (!this.scopeWrites && viewerScopes === undefined) return write();
+    const opts = { viewerScopes };
+    return this.store.runWithScopedWrites(opts, () => write(opts));
   }
 
   handlePayload(payload: unknown): JsonRpcResponse | JsonRpcResponse[] | null {
@@ -579,17 +599,10 @@ export class ContextGraphMcpSession {
       if (req.method === "tools/list") {
         if (isNotification) return null;
         const cursor = req.params?.cursor;
-        if (cursor !== undefined && cursor !== V03_TOOLS_CURSOR) {
+        if (cursor !== undefined) {
           return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid cursor" } };
         }
-        return {
-          jsonrpc: "2.0",
-          id,
-          result:
-            cursor === undefined
-              ? { tools: MCP_TOOLS.slice(0, CORE_TOOL_COUNT), nextCursor: V03_TOOLS_CURSOR }
-              : { tools: MCP_TOOLS.slice(CORE_TOOL_COUNT) },
-        };
+        return { jsonrpc: "2.0", id, result: { tools: [...MCP_TOOLS] } };
       }
 
       if (req.method === "tools/call") {
@@ -659,7 +672,15 @@ export class ContextGraphMcpSession {
       case "cg_add_node": {
         const graphId = requireNonEmptyString(args.graphId, "graphId");
         const { graphId: _ignored, ...rest } = args;
-        const node = this.store.addNode(graphId, toAddNodeInput(rest));
+        const input = toAddNodeInput(rest);
+        const node = this.scopedWrite(args, (opts) => {
+          const created = this.store.addNode(graphId, input, opts);
+          if (!opts) return created;
+          if (!isNodeVisibleToScopes(created, opts.viewerScopes, this.store.getAclPolicy())) {
+            return { id: created.id };
+          }
+          return this.store.getNode(graphId, created.id, opts);
+        });
         return { ok: true, node };
       }
       case "cg_link_nodes": {
@@ -667,13 +688,17 @@ export class ContextGraphMcpSession {
         const sourceId = requireNonEmptyString(args.sourceId, "sourceId");
         const targetId = requireNonEmptyString(args.targetId, "targetId");
         const { graphId: _ignored, ...rest } = args;
-        const edge = this.store.addEdge(graphId, { ...rest, sourceId, targetId } as unknown as AddEdgeInput);
+        const input = { ...rest, sourceId, targetId } as unknown as AddEdgeInput;
+        const edge = this.scopedWrite(args, (opts) => this.store.addEdge(graphId, input, opts));
         return { ok: true, edge };
       }
       case "cg_ingest_turn": {
         const graphId = requireNonEmptyString(args.graphId, "graphId");
+        optionalBoolean("allowUntrustedContent", args.allowUntrustedContent);
         const { graphId: _ignored, ...rest } = args;
-        const res = this.store.ingestTurn(graphId, rest as unknown as IngestTurnInput);
+        const res = this.scopedWrite(args, (opts) =>
+          this.store.ingestTurn(graphId, rest as unknown as IngestTurnInput, opts),
+        );
         return { ok: true, ...res };
       }
       case "cg_ingest_artifacts": {
@@ -689,6 +714,7 @@ export class ContextGraphMcpSession {
         const compiled =
           args.compile === true
             ? compileContext(this.store, {
+                ...(ingestOpts.viewerScopes !== undefined ? { viewerScopes: ingestOpts.viewerScopes } : {}),
                 ...(validatedCompileOpts ?? {}),
                 graphId,
               })
@@ -748,24 +774,25 @@ export class ContextGraphMcpSession {
       case "cg_export_mermaid": {
         const graphId = requireNonEmptyString(args.graphId, "graphId");
         const includeInactive = args.includeInactive !== false;
-        const mermaid = this.store.toMermaid(graphId, { includeInactive });
+        const viewerScopes = viewerScopesArg(args.viewerScopes);
+        const mermaid = this.store.toMermaid(graphId, { includeInactive, viewerScopes });
         return { ok: true, graphId, mermaid };
       }
       case "cg_expand_node": {
         const graphId = requireNonEmptyString(args.graphId, "graphId");
         const nodeId = requireNonEmptyString(args.nodeId, "nodeId");
         const viewerScopes = viewerScopesArg(args.viewerScopes);
-        if (viewerScopes && !isNodeVisibleToScopes(this.store.getNode(graphId, nodeId), viewerScopes)) {
-          // Same answer as a missing node, so hidden IDs are not confirmed.
-          throw new NotFoundError(`Node '${nodeId}' not found in graph '${graphId}'`);
-        }
-        return this.store.expandNode(graphId, nodeId);
+        return this.store.expandNode(graphId, nodeId, { viewerScopes });
       }
       case "cg_resolve_conflict": {
-        const res = this.store.resolveConflict(requireNonEmptyString(args.graphId, "graphId"), {
-          winnerNodeId: requireNonEmptyString(args.winnerNodeId, "winnerNodeId"),
-          loserNodeId: requireNonEmptyString(args.loserNodeId, "loserNodeId"),
-        });
+        const graphId = requireNonEmptyString(args.graphId, "graphId");
+        const winnerNodeId = requireNonEmptyString(args.winnerNodeId, "winnerNodeId");
+        const loserNodeId = requireNonEmptyString(args.loserNodeId, "loserNodeId");
+        const viewerScopes = viewerScopesArg(args.viewerScopes);
+        const opts = { viewerScopes };
+        const res = this.store.runWithScopedWrites(opts, () =>
+          this.store.resolveConflict(graphId, { winnerNodeId, loserNodeId }, opts),
+        );
         return {
           ok: true,
           winner: withoutEmbedding(res.winner),
@@ -840,8 +867,9 @@ export class ContextGraphMcpSession {
 export function handleMcpJsonRpc(
   store: GraphStore,
   req: unknown,
+  options?: { scopeWrites?: boolean },
 ): JsonRpcResponse | JsonRpcResponse[] | null {
-  const session = new ContextGraphMcpSession(store);
+  const session = new ContextGraphMcpSession(store, options);
   return session.handlePayload(req);
 }
 

@@ -27,10 +27,13 @@ Options:
   -h, --help              Show this help message
 
 Environment:
-  HOST                    HTTP listen host (default: 127.0.0.1)
-  PORT                    HTTP listen port (default: 52341)
-  DATA_PATH               SQLite database path (default: data/context-graph.db)
-  CG_AUTH_TOKEN           Bearer token for /v1/*, /mcp, and full /health stats (required, >=16 chars for non-loopback HOST)
+  HOST                        HTTP listen host (default: 127.0.0.1)
+  PORT                        HTTP listen port (default: 52341)
+  DATA_PATH                   SQLite database path (default: data/context-graph.db)
+  CG_AUTH_TOKEN               Bearer token for /v1/*, /mcp, and full /health stats (required, >=16 chars for non-loopback HOST)
+  CG_STRICT_CODING_AGENT_MODE  Set to 1 to deny private scopes even with explicit or wildcard viewer access
+  CG_PRIVATE_SCOPES           Comma-separated private scope patterns (default: personal:private; nonempty values replace the default)
+  CG_DENY_SCOPES              Comma-separated scope patterns denied regardless of viewer access
 `;
 
 export interface CliIo {
