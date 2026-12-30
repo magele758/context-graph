@@ -2432,5 +2432,28 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
         );
       }
     });
+
+    it("rejects secrets in POST /nodes aclScopes with 400 SECRET_DETECTED and zero echo", async () => {
+      const secretCore = "HttpAclScopesSecretNoEcho1234567";
+      const secret = ["sk", "proj", secretCore].join("-");
+      const graphId = "http_v03_acl_scopes_secret_guard";
+      const graphUrl = `${baseUrl}/v1/graphs/${graphId}`;
+      await createGraph(graphId);
+
+      const res = await writeJson(`${graphUrl}/nodes`, {
+        kind: "fact",
+        content: "Clean content",
+        aclScopes: [secret],
+      });
+      const rawResponse = await res.text();
+      assert.equal(res.status, 400);
+      assert.equal(rawResponse.includes(secret), false);
+      assert.equal(rawResponse.includes(secretCore), false);
+      const body = JSON.parse(rawResponse) as Json;
+      assert.equal(body.ok, false);
+      assert.equal((body.error as Json).code, "SECRET_DETECTED");
+      assert.deepEqual(app.store.listAllNodesRaw(graphId), []);
+      assert.deepEqual((await expectJson(await fetch(`${graphUrl}/nodes`))).nodes, []);
+    });
   });
 });

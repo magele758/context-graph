@@ -1211,6 +1211,13 @@ export class GraphStore {
       elaborates: normalizeJsonArray<string>(readJsonWriteField(input, "elaborates"), "elaborates", allowUntrustedContent),
       conflictsWith: normalizeJsonArray<string>(readJsonWriteField(input, "conflictsWith"), "conflictsWith", allowUntrustedContent),
     };
+    const rawAclScopes = readJsonWriteField(input, "aclScopes");
+    const normalizedAclScopes = Array.isArray(rawAclScopes)
+      ? normalizeJsonArray<unknown>(rawAclScopes, "aclScopes", allowUntrustedContent)
+      : [];
+    const aclScopes = normalizedAclScopes
+      .filter((scope): scope is string => typeof scope === "string" && scope.trim().length > 0)
+      .map((scope) => scope.trim());
     if (!internalOpts.skipSecurityGuard) {
       const guard = assertSafeWriteContent(
         {
@@ -1224,6 +1231,7 @@ export class GraphStore {
           resourceKey: inputResourceKey,
           expectedParentNodeId,
           evidenceRefs,
+          aclScopes: normalizedAclScopes,
           ...inlineEdgeTargets,
         },
         { allowUntrustedContent },
@@ -1236,11 +1244,6 @@ export class GraphStore {
       }
     }
 
-    const aclScopes = Array.isArray(input.aclScopes)
-      ? input.aclScopes
-          .filter((scope): scope is string => typeof scope === "string" && scope.trim().length > 0)
-          .map((scope) => scope.trim())
-      : [];
     const { viewerAccess } = internalOpts;
     const seqRow = this.db
       .prepare("SELECT COALESCE(MAX(seq), 0) as max_seq FROM nodes WHERE graph_id = ?")

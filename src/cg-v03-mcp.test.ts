@@ -932,6 +932,28 @@ describe("v0.3 MCP security guard", () => {
       }
     }
   });
+
+  itWithGraph("rejects secrets in cg_add_node aclScopes with SECRET_DETECTED and zero echo", () => {
+    const scopeSecretCore = "McpAclScopeSecretNoEcho123456789";
+    const scopeSecret = ["sk", "proj", scopeSecretCore].join("-");
+    const res = rpc("tools/call", {
+      name: "cg_add_node",
+      arguments: {
+        graphId: "g",
+        kind: "fact",
+        content: "Clean node body",
+        aclScopes: [scopeSecret],
+      },
+    });
+    assert.equal(res.result.isError, true);
+    const rawJsonRpc = JSON.stringify(res);
+    assert.ok(!rawJsonRpc.includes(scopeSecret));
+    assert.ok(!rawJsonRpc.includes(scopeSecretCore));
+    const parsed = JSON.parse(res.result.content[0].text);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.code, "SECRET_DETECTED");
+    assert.equal(store.listAllNodesRaw("g").length, 0);
+  });
 });
 
 describe("v0.3 fork and merge", () => {
