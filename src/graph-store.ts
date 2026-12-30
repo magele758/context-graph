@@ -1096,7 +1096,14 @@ export class GraphStore {
     if (!internalOpts?.skipSecurityGuard) {
       validateAllowUntrustedContent(input.allowUntrustedContent);
       const guard = assertSafeWriteContent(
-        { content: input.content, summary: input.summary, stub: input.stub, metadata: input.metadata },
+        {
+          content: input.content,
+          summary: input.summary,
+          stub: input.stub,
+          metadata: input.metadata,
+          resourceKey: input.resourceKey,
+          evidenceRefs: input.evidenceRefs,
+        },
         { allowUntrustedContent: input.allowUntrustedContent },
       );
       if (guard) attachSecurityGuard(metadata, guard);
