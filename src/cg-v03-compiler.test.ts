@@ -2339,4 +2339,204 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
       restoreEnv();
     }
   });
+
+  it("15. scrubs pre-existing expired frozen explicit-validTo Zone 1 rows while preserving permanent frozen superseded and retracted nodes", async () => {
+    const restoreEnv = saveAndClearAclEnv();
+    const stores: GraphStore[] = [];
+
+    try {
+      await withMockNow(Date.parse("2026-01-01T00:00:00.000Z"), async (advanceMs) => {
+        const store = new GraphStore(":memory:");
+        stores.push(store);
+
+        const g = store.createGraph({ name: "legacy-frozen-expired-z1", defaultBudget: 1600 });
+        const explicitValidTo = "2026-01-01T00:00:30.000Z";
+
+        const z1Perm = store.addNode(g.id, {
+          id: "z1_perm",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:perm",
+          content: "Z1_PERM_KEEP: permanent baseline directive.",
+        });
+        assert.equal(z1Perm.validTo, null);
+
+        const z1LegacySup = store.addNode(g.id, {
+          id: "z1_legacy_sup",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:legacy",
+          validTo: explicitValidTo,
+          content: "LEGACY_SUP_SECRET_EXPIRED: old temporary rule.",
+        });
+        assert.equal(z1LegacySup.validTo, explicitValidTo);
+
+        const z1LegacyRet = store.addNode(g.id, {
+          id: "z1_legacy_ret",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          validTo: explicitValidTo,
+          content: "LEGACY_RET_EXPIRED: old retracted temp rule.",
+        });
+        assert.equal(z1LegacyRet.validTo, explicitValidTo);
+
+        const z1PermRet = store.addNode(g.id, {
+          id: "z1_perm_ret",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          content: "PERM_RET_KEEP: permanent retracted directive.",
+        });
+        assert.equal(z1PermRet.validTo, null);
+
+        // Initial compile freezes permanent nodes normally while leaving bounded nodes unfrozen
+        const liveInit = compileContext(store, { graphId: g.id, maxTokens: 1600 });
+        assert.ok(store.getNodeRaw(g.id, "z1_perm").frozenRender !== null);
+        assert.ok(store.getNodeRaw(g.id, "z1_perm_ret").frozenRender !== null);
+        assert.equal(store.getNodeRaw(g.id, "z1_legacy_sup").frozenRender, null);
+        assert.equal(store.getNodeRaw(g.id, "z1_legacy_ret").frozenRender, null);
+        assertPartitionInvariant(liveInit);
+
+        // Simulate pre-upgrade SQLite rows where explicit-validTo Zone 1 nodes were already frozen
+        store.freezeNodeRender(
+          g.id,
+          "z1_legacy_sup",
+          '<node id="z1_legacy_sup" kind="constraint" scope="global" lod="full" resource="policy:legacy" v="1">\nLEGACY_SUP_SECRET_EXPIRED: old temporary rule.\n</node>',
+        );
+        store.freezeNodeRender(
+          g.id,
+          "z1_legacy_ret",
+          '<node id="z1_legacy_ret" kind="constraint" scope="global" lod="full">\nLEGACY_RET_EXPIRED: old retracted temp rule.\n</node>',
+        );
+        assert.ok(store.getNodeRaw(g.id, "z1_legacy_sup").frozenRender !== null);
+        assert.ok(store.getNodeRaw(g.id, "z1_legacy_ret").frozenRender !== null);
+
+        // Advance to t = +5s (still before validTo = +30s): supersede z1_legacy_sup and retract z1_legacy_ret & z1_perm_ret
+        advanceMs(5_000);
+        const z1LegacyV2 = store.addNode(g.id, {
+          id: "z1_legacy_v2",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:legacy",
+          content: "LEGACY_V2_ACTIVE: replacement rule.",
+        });
+        store.updateNode(g.id, "z1_legacy_ret", { status: "retracted" });
+        store.updateNode(g.id, "z1_perm_ret", { status: "retracted" });
+
+        // Confirm explicit validTo is distinct from invalidatedAt and successor validFrom
+        const legacySupRow = store.getNodeRaw(g.id, "z1_legacy_sup");
+        const legacyRetRow = store.getNodeRaw(g.id, "z1_legacy_ret");
+        const permRetRow = store.getNodeRaw(g.id, "z1_perm_ret");
+        assert.equal(legacySupRow.status, "superseded");
+        assert.equal(legacySupRow.supersededBy, "z1_legacy_v2");
+        assert.equal(legacySupRow.validTo, explicitValidTo);
+        assert.equal(legacySupRow.invalidatedAt, "2026-01-01T00:00:05.000Z");
+        assert.equal(z1LegacyV2.validFrom, "2026-01-01T00:00:05.000Z");
+        assert.notEqual(legacySupRow.validTo, legacySupRow.invalidatedAt);
+        assert.notEqual(legacySupRow.validTo, z1LegacyV2.validFrom);
+
+        assert.equal(legacyRetRow.status, "retracted");
+        assert.equal(legacyRetRow.validTo, explicitValidTo);
+        assert.equal(legacyRetRow.invalidatedAt, "2026-01-01T00:00:05.000Z");
+        assert.notEqual(legacyRetRow.validTo, legacyRetRow.invalidatedAt);
+
+        assert.equal(permRetRow.status, "retracted");
+        assert.equal(permRetRow.validTo, "2026-01-01T00:00:05.000Z");
+        assert.equal(permRetRow.invalidatedAt, permRetRow.validTo);
+
+        // Compile live before expiry (t = +5s): z1_legacy_v2 renders cleanly (may freeze <revision of="z1_legacy_sup" v="2">)
+        const liveBeforeExpiry = compileContext(store, { graphId: g.id, maxTokens: 1600 });
+        assert.ok(liveBeforeExpiry.promptText.includes("LEGACY_V2_ACTIVE"));
+        assert.ok(liveBeforeExpiry.zone1Nodes.some((n) => n.id === "z1_legacy_v2"));
+        assert.ok(store.getNodeRaw(g.id, "z1_legacy_sup").frozenRender !== null);
+        assert.ok(store.getNodeRaw(g.id, "z1_legacy_ret").frozenRender !== null);
+        assert.ok(store.getNodeRaw(g.id, "z1_legacy_v2").frozenRender !== null);
+        assert.ok(store.getNodeRaw(g.id, "z1_perm_ret").frozenRender !== null);
+        assertPartitionInvariant(liveBeforeExpiry);
+
+        // Advance past explicit validTo (t = +60s total)
+        advanceMs(55_000);
+        assert.ok(Date.now() > Date.parse(explicitValidTo));
+
+        const liveAfter = compileContext(store, { graphId: g.id, maxTokens: 1600 });
+        const z1After = zone1Section(liveAfter.promptText);
+        assert.ok(!z1After.includes("LEGACY_SUP_SECRET_EXPIRED"));
+        assert.ok(!z1After.includes("LEGACY_RET_EXPIRED"));
+        assert.ok(!liveAfter.promptText.includes('<revision of="z1_legacy_sup"'));
+        assertNoLeakage(
+          liveAfter,
+          ["LEGACY_SUP_SECRET_EXPIRED", "LEGACY_RET_EXPIRED"],
+          ["z1_legacy_sup", "z1_legacy_ret"],
+          { allowExcludedIds: true },
+        );
+        assert.ok(z1After.includes("LEGACY_V2_ACTIVE"));
+        assert.ok(liveAfter.zone1Nodes.some((n) => n.id === "z1_legacy_v2"));
+        assert.ok(z1After.includes("Z1_PERM_KEEP"));
+        assert.ok(liveAfter.zone1Nodes.some((n) => n.id === "z1_perm"));
+        assert.ok(z1After.includes("PERM_RET_KEEP"));
+        assert.ok(!liveAfter.zone1Nodes.some((n) => n.id === "z1_perm_ret"));
+        assert.ok(
+          liveAfter.excludedNodes.some(
+            (e) => e.id === "z1_perm_ret" && e.reason === "retracted",
+          ),
+        );
+        assertPartitionInvariant(liveAfter);
+
+        // Historical query at t = +2s still resolves z1_legacy_sup accurately
+        const hist = compileContext(store, {
+          graphId: g.id,
+          maxTokens: 1600,
+          asOfValidTime: "2026-01-01T00:00:02.000Z",
+        });
+        assert.ok(hist.zone1Nodes.some((n) => n.id === "z1_legacy_sup"));
+        assert.ok(hist.promptText.includes("LEGACY_SUP_SECRET_EXPIRED"));
+        assert.ok(!hist.zone1Nodes.some((n) => n.id === "z1_legacy_v2"));
+        assertPartitionInvariant(hist);
+
+        // Permanent Zone 1 node superseded by z1_perm_v2 (validTo === z1_perm_v2.validFrom) stays in Zone 1 spine with <revision>
+        const z1PermV2 = store.addNode(g.id, {
+          id: "z1_perm_v2",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:perm",
+          content: "Z1_PERM_V2: updated permanent baseline directive.",
+        });
+        const permSupRow = store.getNodeRaw(g.id, "z1_perm");
+        assert.equal(permSupRow.status, "superseded");
+        assert.equal(permSupRow.supersededBy, "z1_perm_v2");
+        assert.equal(permSupRow.validTo, z1PermV2.validFrom);
+
+        const liveAfterPermSup = compileContext(store, { graphId: g.id, maxTokens: 1600 });
+        const z1AfterPermSup = zone1Section(liveAfterPermSup.promptText);
+        assert.equal(
+          z1AfterPermSup,
+          z1After,
+          "frozen permanent Zone 1 spine must stay byte-identical across permanent supersession",
+        );
+        assert.ok(z1AfterPermSup.includes("Z1_PERM_KEEP"));
+        assert.ok(z1AfterPermSup.includes("PERM_RET_KEEP"));
+        assert.ok(z1AfterPermSup.includes("LEGACY_V2_ACTIVE"));
+        assert.ok(!liveAfterPermSup.promptText.includes('<revision of="z1_legacy_sup"'));
+        assert.ok(liveAfterPermSup.promptText.includes('<revision of="z1_perm" v="2">'));
+        assert.ok(liveAfterPermSup.promptText.includes("Z1_PERM_V2"));
+        assert.ok(
+          store.getNodeRaw(g.id, "z1_perm_v2").frozenRender?.startsWith('<revision of="z1_perm" v="2">'),
+        );
+        assert.ok(
+          liveAfterPermSup.excludedNodes.some(
+            (e) => e.id === "z1_perm" && e.reason === "superseded" && e.supersededBy === "z1_perm_v2",
+          ),
+        );
+        assertNoLeakage(
+          liveAfterPermSup,
+          ["LEGACY_SUP_SECRET_EXPIRED", "LEGACY_RET_EXPIRED"],
+          ["z1_legacy_sup", "z1_legacy_ret"],
+          { allowExcludedIds: true },
+        );
+        assertPartitionInvariant(liveAfterPermSup);
+      });
+    } finally {
+      for (const s of stores) s.close();
+      restoreEnv();
+    }
+  });
 });

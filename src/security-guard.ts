@@ -165,12 +165,13 @@ const MAX_DEPTH = 8;
 const MAX_VISITED = 10_000;
 const ARRAY_INDEX_PATTERN = /^(?:0|[1-9]\d*)$/;
 
-function isStrictPlainObject(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+function joinKeyField(parentField: string, key: string, keyMatched: boolean): string {
+  const safeKey = keyMatched ? "<key>" : key;
+  return parentField ? `${parentField}.${safeKey}` : safeKey;
+}
+
+function joinIndexField(parentField: string, key: string): string {
+  return parentField ? `${parentField}[${key}]` : `[${key}]`;
 }
 
 function collectMatchSpans(text: string, pattern: RegExp): Array<[number, number]> {
@@ -292,25 +293,41 @@ function inspectKey(
 }
 
 /**
- * Recursively inspect a plain-object write payload and its keys using bounded iterative BFS.
+ * Recursively inspect JSON-serializable objects, arrays, boxed strings, and `toJSON()` outputs
+ * along with their keys using bounded iterative BFS.
  */
 export function inspectWriteContent(fields: Record<string, unknown>): SecurityGuardInspectionResult {
   const secretFindings: SecurityGuardFinding[] = [];
   const injectionFindings: SecurityGuardFinding[] = [];
 
-  if (!isStrictPlainObject(fields)) {
+  if (fields === null || typeof fields !== "object") {
     return { secretFindings, injectionFindings, truncated: false };
   }
 
   let truncated = false;
   const visited = new Set<object>();
-  visited.add(fields);
+  const queue: QueueItem[] = [{ value: fields, field: "", depth: 0 }];
 
-  const queue: QueueItem[] = [];
-  for (const [key, value] of Object.entries(fields)) {
-    const keyMatched = inspectKey(key, "", secretFindings, injectionFindings);
-    queue.push({ value, field: keyMatched ? "<key>" : key, depth: 1 });
-  }
+  const inspectToJson = (
+    obj: object,
+    toJsonFn: Function,
+    field: string,
+    depth: number,
+  ): void => {
+    if (depth >= MAX_DEPTH || visited.size >= MAX_VISITED) {
+      truncated = true;
+      return;
+    }
+    visited.add(obj);
+    let jsonResult: unknown;
+    try {
+      jsonResult = toJsonFn.call(obj);
+    } catch {
+      truncated = true;
+      return;
+    }
+    queue.push({ value: jsonResult, field, depth: depth + 1 });
+  };
 
   let head = 0;
   while (head < queue.length) {
@@ -322,52 +339,220 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
       continue;
     }
 
-    if (Array.isArray(value)) {
-      if (visited.has(value)) {
+    if (value === null || typeof value !== "object") {
+      continue;
+    }
+
+    if (visited.has(value)) {
+      continue;
+    }
+
+    let isBoxedString: boolean;
+    try {
+      isBoxedString = value instanceof String;
+    } catch {
+      truncated = true;
+      visited.add(value);
+      continue;
+    }
+
+    // Case A: boxed String instances
+    if (isBoxedString) {
+      let strValue: string;
+      try {
+        strValue = String.prototype.valueOf.call(value);
+      } catch {
+        truncated = true;
+        visited.add(value);
         continue;
       }
+
+      const strField = field || "content";
+      secretFindings.push(...detectSecrets(strValue, strField));
+      injectionFindings.push(...detectPromptInjection(strValue, strField));
+
+      let nonIndexKeys: string[];
+      let toJsonFn: unknown;
+      try {
+        const keys = Object.keys(value);
+        nonIndexKeys = keys.filter(
+          (k) => !ARRAY_INDEX_PATTERN.test(k) || Number(k) >= strValue.length,
+        );
+        toJsonFn = (value as unknown as Record<string, unknown>).toJSON;
+      } catch {
+        truncated = true;
+        visited.add(value);
+        continue;
+      }
+
+      if (nonIndexKeys.length === 0 && typeof toJsonFn !== "function") {
+        visited.add(value);
+        continue;
+      }
+
       if (depth >= MAX_DEPTH || visited.size >= MAX_VISITED) {
-        if (Object.keys(value).length > 0) {
+        truncated = true;
+        continue;
+      }
+
+      visited.add(value);
+
+      if (typeof toJsonFn === "function") {
+        let jsonResult: unknown;
+        try {
+          jsonResult = toJsonFn.call(value);
+        } catch {
           truncated = true;
         }
-        continue;
-      }
-      visited.add(value);
-      const record = value as unknown as Record<string, unknown>;
-      for (const key of Object.keys(value)) {
-        const isIndex = ARRAY_INDEX_PATTERN.test(key);
-        let childField: string;
-        if (isIndex) {
-          childField = `${field}[${key}]`;
-        } else {
-          const keyMatched = inspectKey(key, field, secretFindings, injectionFindings);
-          const safeKey = keyMatched ? "<key>" : key;
-          childField = `${field}.${safeKey}`;
+        if (jsonResult !== undefined) {
+          queue.push({ value: jsonResult, field, depth: depth + 1 });
         }
-        queue.push({ value: record[key], field: childField, depth: depth + 1 });
+      }
+
+      const record = value as unknown as Record<string, unknown>;
+      for (const key of nonIndexKeys) {
+        const keyMatched = inspectKey(key, field, secretFindings, injectionFindings);
+        let childValue: unknown;
+        try {
+          childValue = record[key];
+        } catch {
+          truncated = true;
+          continue;
+        }
+        queue.push({
+          value: childValue,
+          field: joinKeyField(field, key, keyMatched),
+          depth: depth + 1,
+        });
       }
       continue;
     }
 
-    if (isStrictPlainObject(value)) {
-      if (visited.has(value)) {
+    let isArray: boolean;
+    try {
+      isArray = Array.isArray(value);
+    } catch {
+      truncated = true;
+      visited.add(value);
+      continue;
+    }
+
+    // Case B: arrays
+    if (isArray) {
+      let toJsonFn: unknown;
+      try {
+        toJsonFn = (value as unknown as Record<string, unknown>).toJSON;
+      } catch {
+        truncated = true;
+        visited.add(value);
         continue;
       }
+
+      if (typeof toJsonFn === "function") {
+        inspectToJson(value, toJsonFn, field, depth);
+        continue;
+      }
+
+      let keys: string[];
+      try {
+        keys = Object.keys(value);
+      } catch {
+        truncated = true;
+        visited.add(value);
+        continue;
+      }
+
       if (depth >= MAX_DEPTH || visited.size >= MAX_VISITED) {
-        if (Object.keys(value).length > 0) {
+        if (keys.length > 0) {
           truncated = true;
         }
         continue;
       }
+
       visited.add(value);
-      for (const [key, childValue] of Object.entries(value)) {
-        const keyMatched = inspectKey(key, field, secretFindings, injectionFindings);
-        queue.push({
-          value: childValue,
-          field: keyMatched ? `${field}.<key>` : `${field}.${key}`,
-          depth: depth + 1,
-        });
+      const record = value as unknown as Record<string, unknown>;
+      for (const key of keys) {
+        let childField: string;
+        if (ARRAY_INDEX_PATTERN.test(key)) {
+          childField = joinIndexField(field, key);
+        } else {
+          const keyMatched = inspectKey(key, field, secretFindings, injectionFindings);
+          childField = joinKeyField(field, key, keyMatched);
+        }
+        let childValue: unknown;
+        try {
+          childValue = record[key];
+        } catch {
+          truncated = true;
+          continue;
+        }
+        queue.push({ value: childValue, field: childField, depth: depth + 1 });
       }
+      continue;
+    }
+
+    // Case C: benign direct built-ins
+    let isBenignBuiltIn = false;
+    try {
+      const proto = Object.getPrototypeOf(value);
+      const isDirectBenignProto =
+        proto === Date.prototype ||
+        proto === RegExp.prototype ||
+        proto === Map.prototype ||
+        proto === Set.prototype;
+      isBenignBuiltIn =
+        isDirectBenignProto &&
+        !Object.prototype.hasOwnProperty.call(value, "toJSON") &&
+        Object.keys(value).length === 0;
+    } catch {
+      truncated = true;
+      visited.add(value);
+      continue;
+    }
+
+    if (isBenignBuiltIn) {
+      continue;
+    }
+
+    // Case D: all other non-null objects
+    let toJsonFn: unknown;
+    try {
+      toJsonFn = (value as unknown as Record<string, unknown>).toJSON;
+    } catch {
+      truncated = true;
+      visited.add(value);
+      continue;
+    }
+
+    if (typeof toJsonFn === "function") {
+      inspectToJson(value, toJsonFn, field, depth);
+      continue;
+    }
+
+    let entries: Array<[string, unknown]>;
+    try {
+      entries = Object.entries(value);
+    } catch {
+      truncated = true;
+      visited.add(value);
+      continue;
+    }
+
+    if (depth >= MAX_DEPTH || visited.size >= MAX_VISITED) {
+      if (entries.length > 0) {
+        truncated = true;
+      }
+      continue;
+    }
+
+    visited.add(value);
+    for (const [key, childValue] of entries) {
+      const keyMatched = inspectKey(key, field, secretFindings, injectionFindings);
+      queue.push({
+        value: childValue,
+        field: joinKeyField(field, key, keyMatched),
+        depth: depth + 1,
+      });
     }
   }
 
