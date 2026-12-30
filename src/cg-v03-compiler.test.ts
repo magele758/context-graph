@@ -2443,12 +2443,13 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
         assert.equal(permRetRow.validTo, "2026-01-01T00:00:05.000Z");
         assert.equal(permRetRow.invalidatedAt, permRetRow.validTo);
 
-        // Compile live before expiry (t = +5s): z1_legacy_v2 renders cleanly (may freeze <revision of="z1_legacy_sup" v="2">)
+        assert.equal(legacySupRow.frozenRender, null);
+        assert.equal(legacyRetRow.frozenRender, null);
+
+        // Compile live before expiry (t = +5s): the replacement renders without a legacy frozen prefix.
         const liveBeforeExpiry = compileContext(store, { graphId: g.id, maxTokens: 1600 });
         assert.ok(liveBeforeExpiry.promptText.includes("LEGACY_V2_ACTIVE"));
         assert.ok(liveBeforeExpiry.zone1Nodes.some((n) => n.id === "z1_legacy_v2"));
-        assert.ok(store.getNodeRaw(g.id, "z1_legacy_sup").frozenRender !== null);
-        assert.ok(store.getNodeRaw(g.id, "z1_legacy_ret").frozenRender !== null);
         assert.ok(store.getNodeRaw(g.id, "z1_legacy_v2").frozenRender !== null);
         assert.ok(store.getNodeRaw(g.id, "z1_perm_ret").frozenRender !== null);
         assertPartitionInvariant(liveBeforeExpiry);
@@ -2537,6 +2538,51 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
     } finally {
       for (const s of stores) s.close();
       restoreEnv();
+    }
+  });
+
+  it("16. keeps an expired legacy frozen Zone 1 loser out of live prompts after resolveConflict", async () => {
+    const store = new GraphStore(":memory:");
+    try {
+      await withMockNow(Date.parse("2026-01-01T00:00:00.000Z"), async (advanceMs) => {
+        const graph = store.createGraph({ name: "Expired frozen conflict", defaultBudget: 1200 });
+        const loser = store.addNode(graph.id, {
+          id: "bounded_loser",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:conflict",
+          ttlSeconds: 30,
+          content: "BOUNDED_LOSER: temporary policy.",
+        });
+        const winner = store.addNode(graph.id, {
+          id: "permanent_winner",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:conflict",
+          expectedVersion: 99,
+          onConflict: "fork_conflict",
+          content: "PERMANENT_WINNER: approved policy.",
+        });
+        const legacyRender = '<node id="bounded_loser" kind="constraint" lod="full">BOUNDED_LOSER</node>';
+        store.freezeNodeRender(graph.id, loser.id, legacyRender);
+        assert.equal(store.getNodeRaw(graph.id, loser.id).frozenRender, legacyRender);
+        assert.ok(compileContext(store, { graphId: graph.id }).promptText.includes("BOUNDED_LOSER"));
+
+        advanceMs(60_000);
+        assert.ok(!compileContext(store, { graphId: graph.id }).promptText.includes("BOUNDED_LOSER"));
+        store.resolveConflict(graph.id, { winnerNodeId: winner.id, loserNodeId: loser.id });
+
+        const result = compileContext(store, { graphId: graph.id });
+        assert.ok(result.promptText.includes("PERMANENT_WINNER"));
+        assert.ok(!result.promptText.includes("BOUNDED_LOSER"));
+        const resolved = store.getNodeRaw(graph.id, loser.id);
+        assert.equal(resolved.status, "superseded");
+        assert.equal(resolved.validTo, "2026-01-01T00:00:30.000Z");
+        assert.equal(resolved.invalidatedAt, "2026-01-01T00:01:00.000Z");
+        assert.equal(resolved.frozenRender, null);
+      });
+    } finally {
+      store.close();
     }
   });
 });

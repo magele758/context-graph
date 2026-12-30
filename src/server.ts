@@ -507,8 +507,7 @@ const INLINE_NODE_EDGE_FIELDS = [
   "conflictsWith",
 ] as const;
 
-function validateInlineNodeEdgeTargets(body: Record<string, unknown>): string[] {
-  const targets: string[] = [];
+function validateInlineNodeEdgeTargets(body: Record<string, unknown>): void {
   for (const field of INLINE_NODE_EDGE_FIELDS) {
     const raw = body[field];
     if (raw === undefined) continue;
@@ -518,11 +517,8 @@ function validateInlineNodeEdgeTargets(body: Record<string, unknown>): string[] 
     ) {
       validationError(`'${field}' must be an array of non-empty strings`);
     }
-    const trimmed = raw.map((item) => item.trim());
-    body[field] = trimmed;
-    targets.push(...trimmed);
+    body[field] = raw.map((item) => item.trim());
   }
-  return targets;
 }
 
 const WRAPPED_STORE_META = new WeakMap<
@@ -831,20 +827,7 @@ export function createContextGraphServer(
         if (subPath === "nodes" && method === "POST") {
           const body = await readJsonBody(req);
           validateAddNodeV03Fields(body);
-          const inlineTargets = validateInlineNodeEdgeTargets(body);
-          if (inlineTargets.length > 0) {
-            store.getGraph(graphId);
-            const candidateId =
-              typeof body.id === "string" && body.id.trim().length > 0 ? body.id.trim() : undefined;
-            const candidateAclScopes = Array.isArray(body.aclScopes) ? (body.aclScopes as string[]) : [];
-            if (!isNodeVisibleToScopes({ aclScopes: candidateAclScopes }, viewerScopes, store.getAclPolicy())) {
-              throw new NotFoundError(`Node '${candidateId ?? "new"}' not found in graph '${graphId}'`);
-            }
-            for (const targetId of inlineTargets) {
-              if (candidateId !== undefined && targetId === candidateId) continue;
-              requireVisibleNode(store, graphId, targetId, viewerScopes);
-            }
-          }
+          validateInlineNodeEdgeTargets(body);
           try {
             const writeOptions = { viewerScopes };
             const { id } = store.runWithScopedWrites(writeOptions, () =>
@@ -919,8 +902,6 @@ export function createContextGraphServer(
           }
           const sourceId = requireNonEmptyString(body.sourceId, "sourceId");
           const targetId = requireNonEmptyString(body.targetId, "targetId");
-          requireVisibleNode(store, graphId, sourceId, viewerScopes);
-          requireVisibleNode(store, graphId, targetId, viewerScopes);
           const writeOptions = { viewerScopes };
           const edge = store.runWithScopedWrites(writeOptions, () =>
             store.addEdge(graphId, { ...body, kind, sourceId, targetId }, writeOptions),

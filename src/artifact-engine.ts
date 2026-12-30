@@ -75,6 +75,29 @@ function validateAllowUntrustedContent(value: unknown): asserts value is boolean
   }
 }
 
+function normalizeToolEventArgs(
+  event: { args?: unknown },
+  field: string,
+  allowUntrustedContent?: boolean,
+): Record<string, unknown> | undefined {
+  let args: unknown;
+  try {
+    const raw = event.args;
+    if (raw === undefined) return undefined;
+    if (!isPlainObject(raw)) throw new TypeError();
+    const serialized = JSON.stringify(raw);
+    if (serialized === undefined) throw new TypeError();
+    args = JSON.parse(serialized) as unknown;
+  } catch {
+    throw new ContextGraphError(`${field} must be a JSON-serializable object`, "VALIDATION_ERROR", 400);
+  }
+  if (!isPlainObject(args)) {
+    assertSafeWriteContent({ args }, { allowUntrustedContent });
+    throw new ContextGraphError(`${field} must serialize to a JSON object`, "VALIDATION_ERROR", 400);
+  }
+  return args;
+}
+
 /**
  * Validates raw HTTP / MCP `events` payload strictly, enforcing batch bounds
  * (`<= 2000`) and full per-item schema safety so malformed payloads always fail
@@ -134,13 +157,8 @@ export function validateToolEvents(raw: unknown): ToolTrajectoryEvent[] {
         400,
       );
     }
-    if (item.args !== undefined && !isPlainObject(item.args)) {
-      throw new ContextGraphError(
-        `events[${i}].args must be a plain object when provided`,
-        "VALIDATION_ERROR",
-        400,
-      );
-    }
+    // Transport callers share this detached snapshot with trajectory pruning.
+    const args = normalizeToolEventArgs(item, `events[${i}].args`);
     if (item.machineId !== undefined && typeof item.machineId !== "string") {
       throw new ContextGraphError(
         `events[${i}].machineId must be a string when provided`,
@@ -181,7 +199,7 @@ export function validateToolEvents(raw: unknown): ToolTrajectoryEvent[] {
       tool: item.tool,
       ok: item.ok,
       output: item.output,
-      ...(item.args !== undefined ? { args: item.args } : {}),
+      ...(args !== undefined ? { args } : {}),
       ...(item.machineId !== undefined ? { machineId: item.machineId } : {}),
       ...(item.scope !== undefined ? { scope: item.scope } : {}),
       ...(item.turn !== undefined ? { turn: item.turn } : {}),
@@ -1414,15 +1432,25 @@ function ingestToolArtifactsInTx(
   };
 
   for (const rawEvent of events) {
-    const effectiveEvent: ToolTrajectoryEvent =
-      opts?.machineId && !rawEvent.machineId
-        ? { ...rawEvent, machineId: opts.machineId }
-        : rawEvent;
-    const c = classifyToolEvent(effectiveEvent);
+    // Direct callers can supply accessors or toJSON hooks. Use only the detached
+    // args snapshot below. Transport-validated args already contain plain JSON.
+    const args = normalizeToolEventArgs(rawEvent, "args", allowUntrustedContent);
+    const effectiveEvent: ToolTrajectoryEvent = {
+      args,
+      callId: rawEvent.callId,
+      tool: rawEvent.tool,
+      ok: rawEvent.ok,
+      output: rawEvent.output,
+      seq: rawEvent.seq,
+      turn: rawEvent.turn,
+      machineId: rawEvent.machineId || opts?.machineId,
+      scope: rawEvent.scope,
+    };
     const securityGuard = assertSafeWriteContent(
-      { output: rawEvent.output, args: rawEvent.args },
+      { output: effectiveEvent.output, args },
       { allowUntrustedContent },
     );
+    const c = classifyToolEvent(effectiveEvent);
     if (c.family === "other" || !c.resourceKey) {
       skippedCount++;
       continue;

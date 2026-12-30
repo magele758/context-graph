@@ -729,6 +729,176 @@ describe("Context Graph store hardening", () => {
     }
   });
 
+  it("guards and stores the same JSON metadata snapshot for node and edge writes", () => {
+    const store = new GraphStore();
+    try {
+      const graph = store.createGraph({ name: "Metadata snapshots" });
+      const node = store.addNode(graph.id, { kind: "fact", content: "Existing node", metadata: { retained: true } });
+      const target = store.addNode(graph.id, { kind: "fact", content: "Edge target" });
+      const edge = { sourceId: node.id, targetId: target.id, kind: "depends_on" } as const;
+      const before = store.getRawGraphSnapshot(graph.id);
+      const writeNode = (metadata: Record<string, unknown>) =>
+        store.addNode(graph.id, { kind: "fact", content: "New node", metadata });
+      const updateNode = (metadata: Record<string, unknown>) => store.updateNode(graph.id, node.id, { metadata });
+      const writeEdge = (metadata: Record<string, unknown>) => store.addEdge(graph.id, { ...edge, metadata });
+
+      const circular: Record<string, unknown> = {};
+      circular.self = circular;
+      for (const write of [writeNode, updateNode, writeEdge]) {
+        const keys: string[] = [];
+        assertWriteRejected(() => write({
+          toJSON(key: string) {
+            keys.push(key);
+            return key === "" ? { value: SECRET } : { value: "Clean in a wrapper" };
+          },
+        }), "SECRET_DETECTED");
+        assert.deepEqual(keys, [""]);
+        assertWriteRejected(() => write({ toJSON: () => SECRET }), "SECRET_DETECTED");
+        assertWriteRejected(() => write({ toJSON: () => [SECRET] }), "SECRET_DETECTED");
+
+        for (const metadata of [
+          { get value() { throw new Error(SECRET); } },
+          { toJSON() { throw new Error(SECRET); } },
+          { toJSON: () => undefined },
+          { toJSON: () => "Invalid metadata shape" },
+          { value: 1n },
+          circular,
+        ]) {
+          assertWriteRejected(() => write(metadata), "VALIDATION_ERROR");
+        }
+      }
+      assert.deepEqual(store.getRawGraphSnapshot(graph.id), before);
+
+      let reads = 0;
+      const added = writeNode({
+        nested: { get value() { return ++reads === 1 ? "First value" : SECRET; } },
+      });
+      assert.equal(reads, 1);
+      assert.deepEqual(store.getNodeRaw(graph.id, added.id).metadata, { nested: { value: "First value" } });
+
+      let serializations = 0;
+      const metadata = {
+        toJSON() {
+          serializations++;
+          return { fixture: "Normalized" };
+        },
+      };
+      const allowed = store.addNode(graph.id, { kind: "fact", content: INJECTION, metadata, allowUntrustedContent: true });
+      assertUntrusted(store.getNodeRaw(graph.id, allowed.id));
+      assert.equal(allowed.metadata.fixture, "Normalized");
+      assert.equal(serializations, 1);
+
+      const updated = store.updateNode(graph.id, node.id, { summary: INJECTION, metadata, allowUntrustedContent: true });
+      assertUntrusted(store.getNodeRaw(graph.id, node.id));
+      assert.equal(updated.metadata.retained, true);
+      assert.equal(updated.metadata.fixture, "Normalized");
+      assert.equal(serializations, 2);
+
+      reads = 0;
+      writeEdge({ get value() { return ++reads === 1 ? "Edge snapshot" : SECRET; } });
+      assert.equal(reads, 1);
+      assert.deepEqual(store.listEdges(graph.id).map((saved) => saved.metadata), [{ value: "Edge snapshot" }]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("normalizes evidence refs and guards all inline edge target IDs", () => {
+    const store = new GraphStore();
+    try {
+      const graph = store.createGraph({ name: "Reference snapshots" });
+      const base = { kind: "fact", content: "Safe node body", allowUntrustedContent: true } as const;
+      for (const field of ["dependsOn", "scopedTo", "summarizes", "elaborates", "conflictsWith"]) {
+        assertWriteRejected(() => store.addNode(graph.id, { ...base, [field]: [SECRET] }), "SECRET_DETECTED");
+      }
+      assertWriteRejected(() => store.addNode(graph.id, {
+        ...base,
+        evidenceRefs: [{ kind: "file", get ref(): string { throw new Error(SECRET); } }],
+      }), "VALIDATION_ERROR");
+      assert.deepEqual(store.listNodes(graph.id), []);
+
+      let reads = 0;
+      const node = store.addNode(graph.id, {
+        ...base,
+        evidenceRefs: [{ kind: "file", get ref() { return ++reads === 1 ? "notes.md" : SECRET; } }],
+      });
+      assert.equal(reads, 1);
+      assert.deepEqual(store.getNodeRaw(graph.id, node.id).evidenceRefs, [{ kind: "file", ref: "notes.md" }]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("creates a supersedes edge for a second approved revision with an injection-shaped resource key", () => {
+    const store = new GraphStore();
+    try {
+      const graph = store.createGraph({ name: "Approved revisions" });
+      const input = { kind: "fact", resourceKey: INJECTION, allowUntrustedContent: true } as const;
+      const first = store.addNode(graph.id, { ...input, content: "Original text" });
+      const next = store.addNode(graph.id, { ...input, content: "Replacement text" });
+      assertUntrusted(first);
+      assertUntrusted(next);
+      assert.equal(next.version, first.version + 1);
+      assert.equal(store.getNodeRaw(graph.id, first.id).supersededBy, next.id);
+      const [edge] = store.listEdges(graph.id, { kind: "supersedes" });
+      assert.equal(edge?.sourceId, next.id);
+      assert.equal(edge?.targetId, first.id);
+      assert.equal(edge?.metadata.autoResourceKey, INJECTION);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("copies guarded inline edge endpoints during fork and merge", () => {
+    const store = new GraphStore();
+    try {
+      const graph = store.createGraph({ name: "Approved inline edge" });
+      const input = { kind: "fact", tier: "stable_frame" } as const;
+      const target = store.addNode(graph.id, { ...input, content: "Target" });
+      const source = store.addNode(graph.id, {
+        ...input, id: INJECTION, content: "Source", dependsOn: [target.id], allowUntrustedContent: true,
+      });
+      assertUntrusted(source);
+      assertWriteRejected(() => store.addEdge(graph.id, {
+        sourceId: source.id, targetId: target.id, kind: "depends_on",
+      }), "INJECTION_DETECTED");
+
+      const fork = store.forkGraph(graph.id);
+      assert.deepEqual(store.listEdges(fork.graph.id).map((edge) => edge.sourceId), [source.id]);
+      const destination = store.createGraph({ name: "Approved inline edge destination" });
+      const merge = store.mergeGraph(destination.id, { sourceGraphId: graph.id });
+      assert.deepEqual(merge.addedEdges.map((edge) => edge.sourceId), [source.id]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("clears legacy bounded renders during turn retraction by ID and by scope", () => {
+    const store = new GraphStore();
+    try {
+      const graph = store.createGraph({ name: "Legacy frozen turn retraction" });
+      const validTo = "2099-01-01T00:00:00.000Z";
+      const rendered = "<node>Legacy frozen rule</node>";
+      const input = { kind: "constraint", tier: "pinned_prefix", content: "Legacy frozen rule" } as const;
+      const byId = store.addNode(graph.id, { ...input, validTo });
+      const byScope = store.addNode(graph.id, { ...input, validTo, scope: "old-rules" });
+      const permanent = store.addNode(graph.id, { ...input, scope: "old-rules" });
+      for (const node of [byId, byScope, permanent]) store.freezeNodeRender(graph.id, node.id, rendered);
+
+      const result = store.ingestTurn(graph.id, { retractNodeIds: [byId.id], retractScopes: ["old-rules"] });
+      assert.deepEqual(result.retractedNodeIds.sort(), [byId.id, byScope.id, permanent.id].sort());
+      for (const node of [byId, byScope]) {
+        const retracted = store.getNodeRaw(graph.id, node.id);
+        assert.equal(retracted.status, "retracted");
+        assert.equal(retracted.validTo, validTo);
+        assert.equal(retracted.frozenRender, null);
+      }
+      assert.equal(store.updateNode(graph.id, permanent.id, { metadata: { reviewed: true } }).frozenRender, rendered);
+    } finally {
+      store.close();
+    }
+  });
+
   it("scans node and turn identity fields and edge IDs and metadata before persisting them", () => {
     const store = new GraphStore();
     try {

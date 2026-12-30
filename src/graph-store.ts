@@ -40,6 +40,7 @@ import {
   type ContextTier,
   type CreateGraphInput,
   type EdgeKind,
+  type EvidenceRef,
   type ExpandedNode,
   type ExpandNodeOptions,
   type GraphEdge,
@@ -221,6 +222,12 @@ interface InternalAddNodeOptions {
   enforceEdgeVisibility?: boolean;
 }
 
+interface InternalAddEdgeOptions {
+  skipSecurityGuard?: boolean;
+  endpointsFromStoredNodes?: boolean;
+  skipSupersededNodeUpdate?: boolean;
+}
+
 function normalizeScopeSet(scopes: readonly string[]): string[] {
   const normalized = new Set<string>();
   for (const value of scopes) {
@@ -284,6 +291,64 @@ function validateAllowUntrustedContent(value: unknown): void {
   if (value !== undefined && typeof value !== "boolean") {
     throw new ContextGraphError("'allowUntrustedContent' must be a boolean", "VALIDATION_ERROR", 400);
   }
+}
+
+function readJsonWriteField<T extends object>(input: T, field: keyof T & string): unknown {
+  try {
+    return input[field];
+  } catch {
+    throw new ContextGraphError(`${field} must be a readable JSON value`, "VALIDATION_ERROR", 400);
+  }
+}
+
+function snapshotJsonValue(raw: unknown): unknown {
+  const serialized = JSON.stringify(raw);
+  if (serialized === undefined) throw new TypeError();
+  return JSON.parse(serialized) as unknown;
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeJsonRecord(
+  raw: unknown,
+  field: string,
+  allowUntrustedContent?: boolean,
+): Record<string, unknown> {
+  if (raw === undefined) return {};
+  let parsed: unknown;
+  try {
+    if (!isJsonRecord(raw)) throw new TypeError();
+    parsed = snapshotJsonValue(raw);
+  } catch {
+    throw new ContextGraphError(`${field} must be a JSON-serializable object`, "VALIDATION_ERROR", 400);
+  }
+  if (!isJsonRecord(parsed)) {
+    assertSafeWriteContent({ [field]: parsed }, { allowUntrustedContent });
+    throw new ContextGraphError(`${field} must serialize to a JSON object`, "VALIDATION_ERROR", 400);
+  }
+  return parsed;
+}
+
+function normalizeJsonArray<T>(
+  raw: unknown,
+  field: string,
+  allowUntrustedContent?: boolean,
+): T[] {
+  if (raw === undefined) return [];
+  let parsed: unknown;
+  try {
+    if (!Array.isArray(raw)) throw new TypeError();
+    parsed = snapshotJsonValue(raw);
+  } catch {
+    throw new ContextGraphError(`${field} must be a JSON-serializable array`, "VALIDATION_ERROR", 400);
+  }
+  if (!Array.isArray(parsed)) {
+    assertSafeWriteContent({ [field]: parsed }, { allowUntrustedContent });
+    throw new ContextGraphError(`${field} must serialize to a JSON array`, "VALIDATION_ERROR", 400);
+  }
+  return parsed as T[];
 }
 
 function attachSecurityGuard(metadata: Record<string, unknown>, guard: SecurityGuardMetadata): void {
@@ -1066,7 +1131,8 @@ export class GraphStore {
         400,
       );
     }
-    if (typeof input.content !== "string" || input.content.trim().length === 0) {
+    const inputContent = input.content;
+    if (typeof inputContent !== "string" || inputContent.trim().length === 0) {
       throw new ContextGraphError("Node 'content' must be a non-empty string", "VALIDATION_ERROR", 400);
     }
     const role = input.role ?? DEFAULT_ROLE_BY_KIND[input.kind];
@@ -1094,7 +1160,8 @@ export class GraphStore {
         400,
       );
     }
-    const authority = input.authority ?? (input.authorId ? "agent_proposal" : defaultAuthorityForKind(kind));
+    const authorIdInput = input.authorId;
+    const authority = input.authority ?? (authorIdInput ? "agent_proposal" : defaultAuthorityForKind(kind));
     if (!NODE_AUTHORITIES.includes(authority)) {
       throw new ContextGraphError(
         `Invalid 'authority'; expected one of: ${NODE_AUTHORITIES.join(", ")}`,
@@ -1110,24 +1177,63 @@ export class GraphStore {
       );
     }
 
-    let metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
+    const {
+      id: inputId,
+      scope: inputScope,
+      summary: inputSummary,
+      stub: inputStub,
+      resourceKey: inputResourceKey,
+      expectedParentNodeId,
+      expectedVersion,
+      allowUntrustedContent,
+    } = input;
+    if (inputId != null && typeof inputId !== "string") {
+      throw new ContextGraphError("'id' must be a string", "VALIDATION_ERROR", 400);
+    }
+    if (inputResourceKey != null && typeof inputResourceKey !== "string") {
+      throw new ContextGraphError("'resourceKey' must be a string or null", "VALIDATION_ERROR", 400);
+    }
+    if (expectedParentNodeId !== undefined && typeof expectedParentNodeId !== "string") {
+      throw new ContextGraphError("'expectedParentNodeId' must be a string", "VALIDATION_ERROR", 400);
+    }
+    if (expectedVersion !== undefined && typeof expectedVersion !== "number") {
+      throw new ContextGraphError("'expectedVersion' must be a number", "VALIDATION_ERROR", 400);
+    }
+    if (!internalOpts.skipSecurityGuard) validateAllowUntrustedContent(allowUntrustedContent);
+    const metadata = normalizeJsonRecord(readJsonWriteField(input, "metadata"), "metadata", allowUntrustedContent);
+    const evidenceRefs = normalizeJsonArray<EvidenceRef>(
+      readJsonWriteField(input, "evidenceRefs"), "evidenceRefs", allowUntrustedContent,
+    );
+    const inlineEdgeTargets = {
+      dependsOn: normalizeJsonArray<string>(readJsonWriteField(input, "dependsOn"), "dependsOn", allowUntrustedContent),
+      scopedTo: normalizeJsonArray<string>(readJsonWriteField(input, "scopedTo"), "scopedTo", allowUntrustedContent),
+      summarizes: normalizeJsonArray<string>(readJsonWriteField(input, "summarizes"), "summarizes", allowUntrustedContent),
+      elaborates: normalizeJsonArray<string>(readJsonWriteField(input, "elaborates"), "elaborates", allowUntrustedContent),
+      conflictsWith: normalizeJsonArray<string>(readJsonWriteField(input, "conflictsWith"), "conflictsWith", allowUntrustedContent),
+    };
     if (!internalOpts.skipSecurityGuard) {
-      validateAllowUntrustedContent(input.allowUntrustedContent);
       const guard = assertSafeWriteContent(
         {
-          id: input.id,
-          scope: input.scope,
-          authorId: input.authorId,
-          content: input.content,
-          summary: input.summary,
-          stub: input.stub,
-          metadata: input.metadata,
-          resourceKey: input.resourceKey,
-          evidenceRefs: input.evidenceRefs,
+          id: inputId,
+          scope: inputScope,
+          authorId: authorIdInput,
+          content: inputContent,
+          summary: inputSummary,
+          stub: inputStub,
+          metadata,
+          resourceKey: inputResourceKey,
+          expectedParentNodeId,
+          evidenceRefs,
+          ...inlineEdgeTargets,
         },
-        { allowUntrustedContent: input.allowUntrustedContent },
+        { allowUntrustedContent },
       );
       if (guard) attachSecurityGuard(metadata, guard);
+    }
+    for (const [field, targets] of Object.entries(inlineEdgeTargets)) {
+      if (targets.some((id) => typeof id !== "string")) {
+        throw new ContextGraphError(`${field} must contain only node IDs`, "VALIDATION_ERROR", 400);
+      }
     }
 
     const aclScopes = Array.isArray(input.aclScopes)
@@ -1144,7 +1250,7 @@ export class GraphStore {
       ? Math.floor(input.turn)
       : Math.max(1, this.maxVisibleTurn(graphId, viewerAccess));
 
-    const id = input.id?.trim() || `n_${seq}_${randomUUID().slice(0, 8)}`;
+    const id = inputId?.trim() || `n_${seq}_${randomUUID().slice(0, 8)}`;
     const dup = this.db
       .prepare("SELECT id FROM nodes WHERE graph_id = ? AND id = ?")
       .get(graphId, id);
@@ -1152,7 +1258,7 @@ export class GraphStore {
       throw new ContextGraphError(`Node '${id}' already exists in graph '${graphId}'`, "ALREADY_EXISTS", 409);
     }
 
-    let resourceKey = input.resourceKey?.trim() ? input.resourceKey.trim() : null;
+    let resourceKey = inputResourceKey?.trim() || null;
     let priorActiveForResource: RawNodeRow[] = [];
     let activeHead: RawNodeRow | undefined;
     let casConflict = false;
@@ -1164,12 +1270,12 @@ export class GraphStore {
         .all(graphId, resourceKey) as unknown as RawNodeRow[];
       priorActiveForResource = priorActiveForResource.filter((row) => this.isRowVisible(row, viewerAccess));
       activeHead = priorActiveForResource[priorActiveForResource.length - 1];
-      if (activeHead && (input.expectedParentNodeId !== undefined || input.expectedVersion !== undefined)) {
+      if (activeHead && (expectedParentNodeId !== undefined || expectedVersion !== undefined)) {
         casConflict =
-          (input.expectedParentNodeId !== undefined && activeHead.id !== input.expectedParentNodeId) ||
-          (input.expectedVersion !== undefined && activeHead.version !== input.expectedVersion);
+          (expectedParentNodeId !== undefined && activeHead.id !== expectedParentNodeId) ||
+          (expectedVersion !== undefined && activeHead.version !== expectedVersion);
         if (casConflict && input.onConflict === "reject") {
-          throw new ConflictError(resourceKey, activeHead.id, input.expectedParentNodeId);
+          throw new ConflictError(resourceKey, activeHead.id, expectedParentNodeId);
         }
       }
       const incomingRank = AUTHORITY_RANK[authority] ?? 1;
@@ -1178,9 +1284,9 @@ export class GraphStore {
       );
     }
 
-    let content = input.content;
+    let content = inputContent;
     let salience = clampSalience(input.salience ?? DEFAULT_SALIENCE_BY_KIND[input.kind]);
-    let scope = input.scope?.trim() || "global";
+    let scope = inputScope?.trim() || "global";
     const correctionSupersedeTargets: GraphNode[] = [];
 
     // Automatic conversational correction supersession for direct `addNode` / HTTP `/nodes` / MCP `cg_add_node`
@@ -1188,7 +1294,7 @@ export class GraphStore {
       !internalOpts.skipAutoCorrection &&
       status === "active" &&
       priorActiveForResource.length === 0 &&
-      (!input.conflictsWith || input.conflictsWith.length === 0) &&
+      inlineEdgeTargets.conflictsWith.length === 0 &&
       kind !== "system" &&
       kind !== "artifact" &&
       kind !== "observation" &&
@@ -1254,18 +1360,15 @@ export class GraphStore {
             content = mergedParts.join("；");
           }
 
-          metadata = {
-            ...metadata,
-            autoSupersededCorrection: true,
-            originalCorrectionText: input.content,
-            supersededTargetIds: matchedTargets.map((m) => m.node.id),
-          };
+          metadata.autoSupersededCorrection = true;
+          metadata.originalCorrectionText = inputContent;
+          metadata.supersededTargetIds = matchedTargets.map((m) => m.node.id);
         }
       }
     }
 
-    if (!internalOpts.skipSecurityGuard && content !== input.content) {
-      const guard = assertSafeWriteContent({ content }, { allowUntrustedContent: input.allowUntrustedContent });
+    if (!internalOpts.skipSecurityGuard && content !== inputContent) {
+      const guard = assertSafeWriteContent({ content }, { allowUntrustedContent });
       if (guard) attachSecurityGuard(metadata, guard);
     }
 
@@ -1296,14 +1399,14 @@ export class GraphStore {
       }
     }
 
-    const suppliedSummary = input.summary?.trim();
-    const suppliedStub = input.stub?.trim();
+    const suppliedSummary = inputSummary?.trim();
+    const suppliedStub = inputStub?.trim();
     const summary = suppliedSummary || deriveSummary(content, kind, resourceKey);
     const stub = suppliedStub || deriveStub(id, kind, resourceKey, version, summary);
     if (!internalOpts.skipSecurityGuard && (!suppliedSummary || !suppliedStub)) {
       const guard = assertSafeWriteContent(
         { summary: suppliedSummary ? undefined : summary, stub: suppliedStub ? undefined : stub },
-        { allowUntrustedContent: input.allowUntrustedContent },
+        { allowUntrustedContent },
       );
       if (guard) attachSecurityGuard(metadata, guard);
     }
@@ -1321,8 +1424,7 @@ export class GraphStore {
       validateTtlOptions(input.ttlSeconds, input.ttlDays);
       validTo = input.validTo === null ? null : canonicalizeIsoTimestamp(input.validTo, "validTo");
     }
-    const authorId = input.authorId?.trim() || null;
-    const evidenceRefs = Array.isArray(input.evidenceRefs) ? input.evidenceRefs : [];
+    const authorId = authorIdInput?.trim() || null;
 
     this.db
       .prepare(
@@ -1371,10 +1473,13 @@ export class GraphStore {
     const autoEdges: GraphEdge[] = [];
     const supersededIds: string[] = [];
     const supersededIdSet = new Set<string>();
+    // These edges reuse guarded inputs or IDs read from existing rows.
+    const addSystemEdge = (edge: AddEdgeInput, access?: ViewerAccessContext): GraphEdge =>
+      this.addEdgeInternal(graphId, edge, access, { skipSecurityGuard: true });
 
     const preserveActiveHeads = casConflict || authorityGuardNodes.length > 0 || internalOpts.skipResourceSupersession === true;
     for (const prev of preserveActiveHeads ? [] : priorActiveForResource) {
-      const edge = this.addEdgeInternal(graphId, {
+      const edge = addSystemEdge({
         sourceId: id,
         targetId: prev.id,
         kind: "supersedes",
@@ -1389,14 +1494,14 @@ export class GraphStore {
 
     if (casConflict && activeHead) {
       autoEdges.push(
-        this.addEdgeInternal(graphId, {
+        addSystemEdge({
           sourceId: id,
           targetId: activeHead.id,
           kind: "conflicts_with",
           metadata: {
             reason: "cas_conflict",
-            expectedParentNodeId: input.expectedParentNodeId,
-            expectedVersion: input.expectedVersion,
+            expectedParentNodeId,
+            expectedVersion,
             actualHeadNodeId: activeHead.id,
             actualHeadVersion: activeHead.version,
           },
@@ -1405,7 +1510,7 @@ export class GraphStore {
     }
     for (const existing of authorityGuardNodes) {
       autoEdges.push(
-        this.addEdgeInternal(graphId, {
+        addSystemEdge({
           sourceId: id,
           targetId: existing.id,
           kind: "conflicts_with",
@@ -1420,7 +1525,7 @@ export class GraphStore {
 
     for (const target of correctionSupersedeTargets) {
       if (target.id === id || supersededIdSet.has(target.id)) continue;
-      const edge = this.addEdgeInternal(graphId, {
+      const edge = addSystemEdge({
         sourceId: id,
         targetId: target.id,
         kind: "supersedes",
@@ -1433,7 +1538,7 @@ export class GraphStore {
 
     for (const targetId of internalOpts.explicitSupersedeIds ?? []) {
       if (targetId === id || supersededIdSet.has(targetId)) continue;
-      const edge = this.addEdgeInternal(graphId, {
+      const edge = addSystemEdge({
         sourceId: id,
         targetId,
         kind: "supersedes",
@@ -1445,20 +1550,20 @@ export class GraphStore {
     }
 
     const edgeAccess = internalOpts.enforceEdgeVisibility ? viewerAccess : undefined;
-    for (const targetId of input.dependsOn ?? []) {
-      autoEdges.push(this.addEdgeInternal(graphId, { sourceId: id, targetId, kind: "depends_on" }, edgeAccess));
+    for (const targetId of inlineEdgeTargets.dependsOn) {
+      autoEdges.push(addSystemEdge({ sourceId: id, targetId, kind: "depends_on" }, edgeAccess));
     }
-    for (const targetId of input.scopedTo ?? []) {
-      autoEdges.push(this.addEdgeInternal(graphId, { sourceId: id, targetId, kind: "scoped_to" }, edgeAccess));
+    for (const targetId of inlineEdgeTargets.scopedTo) {
+      autoEdges.push(addSystemEdge({ sourceId: id, targetId, kind: "scoped_to" }, edgeAccess));
     }
-    for (const targetId of input.summarizes ?? []) {
-      autoEdges.push(this.addEdgeInternal(graphId, { sourceId: id, targetId, kind: "summarizes" }, edgeAccess));
+    for (const targetId of inlineEdgeTargets.summarizes) {
+      autoEdges.push(addSystemEdge({ sourceId: id, targetId, kind: "summarizes" }, edgeAccess));
     }
-    for (const targetId of input.elaborates ?? []) {
-      autoEdges.push(this.addEdgeInternal(graphId, { sourceId: id, targetId, kind: "elaborates" }, edgeAccess));
+    for (const targetId of inlineEdgeTargets.elaborates) {
+      autoEdges.push(addSystemEdge({ sourceId: id, targetId, kind: "elaborates" }, edgeAccess));
     }
-    for (const targetId of input.conflictsWith ?? []) {
-      autoEdges.push(this.addEdgeInternal(graphId, { sourceId: id, targetId, kind: "conflicts_with" }, edgeAccess));
+    for (const targetId of inlineEdgeTargets.conflictsWith) {
+      autoEdges.push(addSystemEdge({ sourceId: id, targetId, kind: "conflicts_with" }, edgeAccess));
     }
 
     this.db.prepare("UPDATE graphs SET updated_at = ? WHERE id = ?").run(now, graphId);
@@ -1491,26 +1596,36 @@ export class GraphStore {
         viewerAccess.viewerScopes,
         viewerAccess.policy,
       );
-      validateAllowUntrustedContent(patch.allowUntrustedContent);
+      const {
+        allowUntrustedContent,
+        content: patchContent,
+        summary: patchSummary,
+        stub: patchStub,
+        scope: patchScope,
+      } = patch;
+      validateAllowUntrustedContent(allowUntrustedContent);
+      const normalizedPatchMetadata = normalizeJsonRecord(
+        readJsonWriteField(patch, "metadata"), "metadata", allowUntrustedContent,
+      );
       const guard = assertSafeWriteContent(
         {
-          scope: patch.scope,
-          content: patch.content,
-          summary: patch.summary,
-          stub: patch.stub,
-          metadata: patch.metadata,
+          scope: patchScope,
+          content: patchContent,
+          summary: patchSummary,
+          stub: patchStub,
+          metadata: normalizedPatchMetadata,
         },
-        { allowUntrustedContent: patch.allowUntrustedContent },
+        { allowUntrustedContent },
       );
-      const content = patch.content ?? existing.content;
+      const content = patchContent ?? existing.content;
       const summary =
-        patch.summary ??
-        (patch.content !== undefined
+        patchSummary ??
+        (patchContent !== undefined
           ? deriveSummary(content, existing.kind, existing.resourceKey)
           : existing.summary);
       const stub =
-        patch.stub ??
-        (patch.content !== undefined || patch.summary !== undefined
+        patchStub ??
+        (patchContent !== undefined || patchSummary !== undefined
           ? deriveStub(existing.id, existing.kind, existing.resourceKey, existing.version, summary)
           : existing.stub);
       const tier = patch.tier ?? existing.tier;
@@ -1529,16 +1644,16 @@ export class GraphStore {
           400,
         );
       }
-      const scope = patch.scope?.trim() || existing.scope;
+      const scope = patchScope?.trim() || existing.scope;
       const salience = patch.salience !== undefined ? clampSalience(patch.salience) : existing.salience;
-      const metadata = { ...existing.metadata, ...patch.metadata };
+      const metadata = { ...existing.metadata, ...normalizedPatchMetadata };
       const existingGuard = existing.metadata.securityGuard as Partial<SecurityGuardMetadata> | undefined;
       if (existingGuard?.untrustedContent === true && existingGuard.injectionDetected === true) {
         metadata.securityGuard = existingGuard;
       }
       if (guard) attachSecurityGuard(metadata, guard);
       const embedding =
-        patch.content !== undefined || patch.summary !== undefined
+        patchContent !== undefined || patchSummary !== undefined
           ? embedText(`${summary}\n${content}`, existing.resourceKey)
           : existing.embedding;
 
@@ -1550,6 +1665,8 @@ export class GraphStore {
                tokens = ?, summary_tokens = ?, stub_tokens = ?,
                tier = ?, scope = ?, salience = ?, status = ?,
                embedding_json = ?, metadata_json = ?,
+               frozen_render = CASE WHEN ? = 'retracted' AND status <> 'retracted' AND valid_to IS NOT NULL
+                                    THEN NULL ELSE frozen_render END,
                valid_to = CASE WHEN ? = 'retracted' THEN COALESCE(valid_to, ?) ELSE valid_to END,
                invalidated_at = CASE WHEN ? = 'retracted' THEN COALESCE(invalidated_at, ?) ELSE invalidated_at END,
                updated_at = ?
@@ -1568,6 +1685,7 @@ export class GraphStore {
           status,
           JSON.stringify(embedding),
           JSON.stringify(metadata),
+          status,
           status,
           now,
           status,
@@ -1633,19 +1751,32 @@ export class GraphStore {
     graphId: string,
     input: AddEdgeInput,
     edgeAccess?: ViewerAccessContext,
+    internalEdgeOpts?: InternalAddEdgeOptions,
   ): GraphEdge {
-    if (!EDGE_KINDS.includes(input.kind)) {
+    const { kind, id: inputId, sourceId, targetId, weight: suppliedWeight } = input;
+    if (!EDGE_KINDS.includes(kind)) {
       throw new ContextGraphError(
         `Invalid edge 'kind'; expected one of: ${EDGE_KINDS.join(", ")}`,
         "VALIDATION_ERROR",
         400,
       );
     }
-    assertSafeWriteContent({ id: input.id, metadata: input.metadata });
+    if ((inputId != null && typeof inputId !== "string") ||
+      typeof sourceId !== "string" || typeof targetId !== "string") {
+      throw new ContextGraphError("Edge IDs must be strings", "VALIDATION_ERROR", 400);
+    }
+    const metadata = normalizeJsonRecord(readJsonWriteField(input, "metadata"), "metadata");
+    if (!internalEdgeOpts?.skipSecurityGuard) {
+      assertSafeWriteContent({
+        id: inputId,
+        metadata,
+        ...(internalEdgeOpts?.endpointsFromStoredNodes ? {} : { sourceId, targetId }),
+      });
+    }
 
     const srcRow = this.db
       .prepare("SELECT id, version, valid_from, acl_scopes_json FROM nodes WHERE graph_id = ? AND id = ?")
-      .get(graphId, input.sourceId) as
+      .get(graphId, sourceId) as
       | { id: string; version: number; valid_from?: string | null; acl_scopes_json?: string | null }
       | undefined;
     if (
@@ -1657,12 +1788,12 @@ export class GraphStore {
           edgeAccess.policy,
         ))
     ) {
-      throw new NotFoundError(`Source node '${input.sourceId}' not found in graph '${graphId}'`);
+      throw new NotFoundError(`Source node '${sourceId}' not found in graph '${graphId}'`);
     }
 
     const tgtRow = this.db
       .prepare("SELECT id, version, acl_scopes_json FROM nodes WHERE graph_id = ? AND id = ?")
-      .get(graphId, input.targetId) as
+      .get(graphId, targetId) as
       | { id: string; version: number; acl_scopes_json?: string | null }
       | undefined;
     if (
@@ -1674,22 +1805,22 @@ export class GraphStore {
           edgeAccess.policy,
         ))
     ) {
-      throw new NotFoundError(`Target node '${input.targetId}' not found in graph '${graphId}'`);
+      throw new NotFoundError(`Target node '${targetId}' not found in graph '${graphId}'`);
     }
 
-    if (input.sourceId === input.targetId) {
-      if (DAG_EDGE_KINDS.has(input.kind)) {
+    if (sourceId === targetId) {
+      if (DAG_EDGE_KINDS.has(kind)) {
         throw new CycleDetectedError(
-          `Self-loop rejected on '${input.kind}' edge for node '${input.sourceId}'`,
+          `Self-loop rejected on '${kind}' edge for node '${sourceId}'`,
         );
       }
       throw new ContextGraphError("Self-loop edges are not allowed", "VALIDATION_ERROR", 400);
     }
 
-    if (DAG_EDGE_KINDS.has(input.kind)) {
-      if (this.isReachable(graphId, input.targetId, input.sourceId, input.kind)) {
+    if (DAG_EDGE_KINDS.has(kind)) {
+      if (this.isReachable(graphId, targetId, sourceId, kind)) {
         throw new CycleDetectedError(
-          `Cycle detected on '${input.kind}': '${input.targetId}' already reaches '${input.sourceId}'`,
+          `Cycle detected on '${kind}': '${targetId}' already reaches '${sourceId}'`,
         );
       }
     }
@@ -1698,16 +1829,16 @@ export class GraphStore {
       .prepare(
         "SELECT * FROM edges WHERE graph_id = ? AND source_id = ? AND target_id = ? AND kind = ?",
       )
-      .get(graphId, input.sourceId, input.targetId, input.kind) as RawEdgeRow | undefined;
+      .get(graphId, sourceId, targetId, kind) as RawEdgeRow | undefined;
     if (existing) {
       return this.hydrateEdge(existing);
     }
 
-    const id = input.id?.trim() || `e_${randomUUID().slice(0, 10)}`;
+    const id = inputId?.trim() || `e_${randomUUID().slice(0, 10)}`;
     const weight =
-      typeof input.weight === "number" && Number.isFinite(input.weight) && input.weight > 0
-        ? input.weight
-        : DEFAULT_EDGE_WEIGHT[input.kind];
+      typeof suppliedWeight === "number" && Number.isFinite(suppliedWeight) && suppliedWeight > 0
+        ? suppliedWeight
+        : DEFAULT_EDGE_WEIGHT[kind];
     const now = new Date().toISOString();
 
     this.db
@@ -1718,25 +1849,32 @@ export class GraphStore {
       .run(
         id,
         graphId,
-        input.sourceId,
-        input.targetId,
-        input.kind,
+        sourceId,
+        targetId,
+        kind,
         weight,
-        JSON.stringify(input.metadata ?? {}),
+        JSON.stringify(metadata),
         now,
       );
 
-    if (input.kind === "supersedes") {
+    if (kind === "supersedes") {
       const nextVersion = Math.max(srcRow.version, tgtRow.version + 1);
-      this.db
-        .prepare(
-          "UPDATE nodes SET status = 'superseded', superseded_by = ?, valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?), updated_at = ? WHERE graph_id = ? AND id = ?",
-        )
-        .run(input.sourceId, srcRow.valid_from ?? now, now, now, graphId, input.targetId);
+      if (!internalEdgeOpts?.skipSupersededNodeUpdate) {
+        this.db
+          .prepare(
+            `UPDATE nodes
+             SET status = 'superseded', superseded_by = ?,
+                 frozen_render = CASE WHEN valid_to IS NOT NULL THEN NULL ELSE frozen_render END,
+                 valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?),
+                 updated_at = ?
+             WHERE graph_id = ? AND id = ?`,
+          )
+          .run(sourceId, srcRow.valid_from ?? now, now, now, graphId, targetId);
+      }
       if (nextVersion > srcRow.version) {
         this.db
           .prepare("UPDATE nodes SET version = ?, updated_at = ? WHERE graph_id = ? AND id = ?")
-          .run(nextVersion, now, graphId, input.sourceId);
+          .run(nextVersion, now, graphId, sourceId);
       }
     }
 
@@ -2317,7 +2455,12 @@ export class GraphStore {
         this.requireVisibleNodeRaw(graphId, retractId, viewerAccess.viewerScopes, viewerAccess.policy);
         const res = this.db
           .prepare(
-            "UPDATE nodes SET status = 'retracted', valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?), updated_at = ? WHERE graph_id = ? AND id = ? AND status != 'retracted'",
+            `UPDATE nodes
+             SET status = 'retracted',
+                 frozen_render = CASE WHEN valid_to IS NOT NULL THEN NULL ELSE frozen_render END,
+                 valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?),
+                 updated_at = ?
+             WHERE graph_id = ? AND id = ? AND status != 'retracted'`,
           )
           .run(now, now, now, graphId, retractId);
         if (Number(res.changes) > 0) {
@@ -2336,7 +2479,14 @@ export class GraphStore {
             continue;
           }
           this.db
-            .prepare("UPDATE nodes SET status = 'retracted', valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?), updated_at = ? WHERE graph_id = ? AND id = ?")
+            .prepare(
+              `UPDATE nodes
+               SET status = 'retracted',
+                   frozen_render = CASE WHEN valid_to IS NOT NULL THEN NULL ELSE frozen_render END,
+                   valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?),
+                   updated_at = ?
+               WHERE graph_id = ? AND id = ?`,
+            )
             .run(now, now, now, graphId, r.id);
           retractedIds.push(r.id);
         }
@@ -2377,10 +2527,16 @@ export class GraphStore {
         throw new ContextGraphError("Conflict winner and loser must differ", "VALIDATION_ERROR", 400);
       }
       const now = new Date().toISOString();
-      this.db.prepare(
-        `UPDATE nodes SET status = 'superseded', superseded_by = ?, valid_to = ?,
-         invalidated_at = ?, updated_at = ? WHERE graph_id = ? AND id = ?`,
-      ).run(winner.id, now, now, now, graphId, loser.id);
+      if (loser.status !== "superseded" || loser.supersededBy !== winner.id) {
+        this.db.prepare(
+          `UPDATE nodes
+           SET status = 'superseded', superseded_by = ?,
+               frozen_render = CASE WHEN valid_to IS NOT NULL THEN NULL ELSE frozen_render END,
+               valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?),
+               updated_at = ?
+           WHERE graph_id = ? AND id = ?`,
+        ).run(winner.id, now, now, now, graphId, loser.id);
+      }
       const edge = this.addEdgeInternal(
         graphId,
         {
@@ -2390,6 +2546,8 @@ export class GraphStore {
           metadata: { reason: "conflict_resolution", resolvedAt: now },
         },
         viewerAccess,
+        // The loser already received the conflict-resolution boundary above.
+        { skipSecurityGuard: true, skipSupersededNodeUpdate: true },
       );
       this.db.prepare(
         `DELETE FROM edges WHERE graph_id = ? AND kind = 'conflicts_with'
@@ -2496,7 +2654,7 @@ export class GraphStore {
         if (!sourceId || !targetId) continue;
         this.addEdgeInternal(child.id, {
           sourceId, targetId, kind: edge.kind, weight: edge.weight, metadata: edge.metadata,
-        });
+        }, undefined, { endpointsFromStoredNodes: true });
       }
       const graph = this.getGraph(child.id);
       return {
@@ -2600,7 +2758,7 @@ export class GraphStore {
         if (!sourceId || !targetId || sourceId === targetId) continue;
         addedEdges.push(this.addEdgeInternal(targetGraphId, {
           sourceId, targetId, kind: edge.kind, weight: edge.weight, metadata: edge.metadata,
-        }));
+        }, undefined, { endpointsFromStoredNodes: true }));
       }
       return {
         graphId: targetGraphId,
