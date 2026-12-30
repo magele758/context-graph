@@ -1,3 +1,4 @@
+import { isNodeVisibleToScopes } from "./acl.ts";
 import {
   compactCodeExcerpt,
   compactCommandExcerpt,
@@ -7,6 +8,7 @@ import {
   truncateAtWordBoundary,
 } from "./excerpt.ts";
 import type { GraphStore } from "./graph-store.ts";
+import { assertSafeWriteContent } from "./security-guard.ts";
 import {
   ContextGraphError,
   type ClassifiedToolEvent,
@@ -65,6 +67,12 @@ export const MAX_TOOL_EVENTS_PER_BATCH = 2000 as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function validateAllowUntrustedContent(value: unknown): asserts value is boolean | undefined {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new ContextGraphError("'allowUntrustedContent' must be a boolean", "VALIDATION_ERROR", 400);
+  }
 }
 
 /**
@@ -204,6 +212,9 @@ export function validateIngestArtifactsOptions(
   }
 
   const nested = isPlainObject(raw.options) ? raw.options : {};
+  validateAllowUntrustedContent(raw.allowUntrustedContent);
+  validateAllowUntrustedContent(nested.allowUntrustedContent);
+  const allowUntrustedContent = raw.allowUntrustedContent ?? nested.allowUntrustedContent;
   const merged: Record<string, unknown> = {
     ...nested,
     ...(raw.scope !== undefined ? { scope: raw.scope } : {}),
@@ -306,6 +317,7 @@ export function validateIngestArtifactsOptions(
     ...(merged.autoCreate !== undefined ? { autoCreate: merged.autoCreate } : {}),
     ...(normalizedGraphName !== undefined ? { graphName: normalizedGraphName } : {}),
     ...(merged.responseMode !== undefined ? { responseMode: merged.responseMode } : {}),
+    ...(allowUntrustedContent !== undefined ? { allowUntrustedContent } : {}),
   };
 }
 
@@ -1242,7 +1254,10 @@ function ingestToolArtifactsInTx(
   events: readonly ToolTrajectoryEvent[],
   opts?: IngestArtifactsOptions,
 ): IngestArtifactsResult {
-  const existingNodes = store.listNodes(graphId);
+  const allowUntrustedContent = opts?.allowUntrustedContent;
+  validateAllowUntrustedContent(allowUntrustedContent);
+  const existingNodes = store.listAllNodesRaw(graphId);
+  const policy = store.getAclPolicy();
   const existingById = new Map<string, GraphNode>();
   const activeByResourceKey = new Map<string, GraphNode[]>();
   const activeFileSubNodesByScope = new Map<string, Set<string>>();
@@ -1304,7 +1319,8 @@ function ingestToolArtifactsInTx(
 
   for (const n of existingNodes) {
     existingById.set(n.id, n);
-    registerActiveNode(n);
+    // Keep hidden nodes in deduplication without borrowing their content or IDs for new artifacts.
+    if (isNodeVisibleToScopes(n, undefined, policy)) registerActiveNode(n);
   }
 
   const defaultScope = opts?.scope?.trim() || "global";
@@ -1368,6 +1384,17 @@ function ingestToolArtifactsInTx(
         ? { ...rawEvent, machineId: opts.machineId }
         : rawEvent;
     const c = classifyToolEvent(effectiveEvent);
+    const toolName = (rawEvent.tool ?? "").trim().toLowerCase();
+    const scanArgs =
+      c.family === "command" ||
+      COMMAND_TOOLS.has(toolName) ||
+      FULL_WRITE_TOOLS.has(toolName) ||
+      PARTIAL_EDIT_TOOLS.has(toolName) ||
+      DELETE_FILE_TOOLS.has(toolName);
+    const securityGuard = assertSafeWriteContent(
+      { output: rawEvent.output, ...(scanArgs ? { args: rawEvent.args } : {}) },
+      { allowUntrustedContent },
+    );
     if (c.family === "other" || !c.resourceKey) {
       skippedCount++;
       continue;
@@ -1379,6 +1406,7 @@ function ingestToolArtifactsInTx(
       continue;
     }
 
+    const securityMetadata = securityGuard ? { securityGuard } : {};
     const turn =
       typeof effectiveEvent.turn === "number" && effectiveEvent.turn >= 1
         ? Math.floor(effectiveEvent.turn)
@@ -1415,7 +1443,9 @@ function ingestToolArtifactsInTx(
           stub,
           resourceKey: c.resourceKey,
           dependsOn,
+          allowUntrustedContent,
           metadata: {
+            ...securityMetadata,
             artifactFamily: "file_error",
             fileOpKind: c.fileOpKind,
             fileScopeKey: scopeKey,
@@ -1485,7 +1515,9 @@ function ingestToolArtifactsInTx(
           stub,
           resourceKey: c.resourceKey,
           dependsOn,
+          allowUntrustedContent,
           metadata: {
+            ...securityMetadata,
             artifactFamily: "file",
             fileOpKind: "partial_edit",
             fileScopeKey: scopeKey,
@@ -1532,7 +1564,9 @@ function ingestToolArtifactsInTx(
           summary,
           stub,
           resourceKey: c.resourceKey,
+          allowUntrustedContent,
           metadata: {
+            ...securityMetadata,
             artifactFamily: "file",
             fileOpKind: "ranged_read",
             fileScopeKey: scopeKey,
@@ -1593,7 +1627,9 @@ function ingestToolArtifactsInTx(
         summary,
         stub,
         resourceKey: c.resourceKey,
+        allowUntrustedContent,
         metadata: {
+          ...securityMetadata,
           artifactFamily: "file",
           fileOpKind: c.fileOpKind,
           fileScopeKey: scopeKey,
@@ -1690,7 +1726,9 @@ function ingestToolArtifactsInTx(
         stub,
         resourceKey: c.resourceKey,
         dependsOn: dependsOn && dependsOn.length > 0 ? dependsOn : undefined,
+        allowUntrustedContent,
         metadata: {
+          ...securityMetadata,
           artifactFamily: "command",
           unresolvedFailure: !ok,
           command: c.command,
@@ -1728,7 +1766,9 @@ function ingestToolArtifactsInTx(
         summary,
         stub,
         resourceKey: c.resourceKey,
+        allowUntrustedContent,
         metadata: {
+          ...securityMetadata,
           artifactFamily: "search",
           searchKey: c.searchKey,
           tool: effectiveEvent.tool,
