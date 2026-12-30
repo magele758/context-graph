@@ -109,6 +109,30 @@ function isLiveTtlExpired(
   );
 }
 
+function isFrozenNodeLiveExpired(
+  node: GraphNode,
+  nodeById: ReadonlyMap<string, GraphNode>,
+  liveNow: string | undefined,
+): boolean {
+  if (liveNow === undefined || node.validTo === null) return false;
+  if (compareTimestamps(node.validTo, liveNow) > 0) return false;
+  if (node.status === "active") return true;
+  if (node.status === "superseded") {
+    // Permanent Zone 1 nodes frozen before supersession have valid_to stamped by supersession itself
+    // (srcRow.valid_from in addEdgeInternal, or now == invalidated_at in resolveConflict).
+    const successor = node.supersededBy ? nodeById.get(node.supersededBy) : undefined;
+    const stampedBySupersession =
+      (successor !== undefined && compareTimestamps(node.validTo, successor.validFrom) === 0) ||
+      (node.invalidatedAt !== null && compareTimestamps(node.validTo, node.invalidatedAt) === 0);
+    return !stampedBySupersession;
+  }
+  if (node.status === "retracted") {
+    // Permanent Zone 1 nodes frozen before retraction have valid_to = COALESCE(valid_to, now) == invalidated_at.
+    return node.invalidatedAt === null || compareTimestamps(node.validTo, node.invalidatedAt) !== 0;
+  }
+  return false;
+}
+
 function isZone1Tier(tier: GraphNode["tier"]): boolean {
   return tier === "pinned_prefix" || tier === "stable_frame";
 }
@@ -207,13 +231,15 @@ function planZone1Blocks(args: {
   const frozenById = new Map<string, GraphNode>();
   let frozenSpine: GraphNode[] = [];
   if (args.useFrozenPrefix) {
+    const nodeById = new Map<string, GraphNode>();
+    for (const n of args.nodes) nodeById.set(n.id, n);
     const frozenCandidates = args.nodes
       .filter(
         (n) =>
           isZone1Tier(n.tier) &&
           typeof n.frozenRender === "string" &&
           n.frozenRender.length > 0 &&
-          !isLiveTtlExpired(n, args.liveNow),
+          !isFrozenNodeLiveExpired(n, nodeById, args.liveNow),
       )
       .sort((a, b) => a.seq - b.seq);
     const pending = new Set(frozenCandidates);

@@ -208,8 +208,24 @@ describe("TTL", () => {
   });
 
   it("reports both numeric overflow and finite targets outside the Date range", () => {
-    const message = "TTL produces an out-of-range timestamp";
+    const message = "TTL produces a validTo timestamp outside supported UTC ISO range (year <= 9999)";
     expectValidation(() => computeValidToFromTtl(start, Number.MAX_VALUE, undefined), message);
     expectValidation(() => computeValidToFromTtl(start, undefined, 100_000_000), message);
+  });
+
+  it("enforces the canonical 4-digit ISO year-9999 boundary", () => {
+    const message = "TTL produces a validTo timestamp outside supported UTC ISO range (year <= 9999)";
+    expectValidation(() => computeValidToFromTtl("9999-12-31T23:59:59.000Z", 2, undefined), message);
+    expectValidation(() => computeValidToFromTtl("9999-12-31T23:59:59.000Z", 1, undefined), message);
+    expectValidation(() => computeValidToFromTtl("9999-12-31T00:00:00.000Z", undefined, 1), message);
+
+    const lastSecond = computeValidToFromTtl("9999-12-31T23:59:58.000Z", 1, undefined);
+    assert.equal(lastSecond, "9999-12-31T23:59:59.000Z");
+    assert.equal(isValidIsoTimestamp(lastSecond), true);
+    assert.equal(canonicalizeIsoTimestamp(lastSecond, "validTo"), "9999-12-31T23:59:59.000Z");
+
+    const lastMillisecond = computeValidToFromTtl("9999-12-31T23:59:59.000Z", 0.999, undefined);
+    assert.equal(lastMillisecond, "9999-12-31T23:59:59.999Z");
+    assert.equal(canonicalizeIsoTimestamp(lastMillisecond, "validTo"), "9999-12-31T23:59:59.999Z");
   });
 });

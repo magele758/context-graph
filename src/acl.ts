@@ -176,13 +176,27 @@ export function validateTtlOptions(ttlSeconds: unknown, ttlDays: unknown): numbe
   return undefined;
 }
 
+const MAX_CANONICAL_ISO_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
+
 export function computeValidToFromTtl(validFromIso: string, ttlSeconds: unknown, ttlDays: unknown): string | null {
   const ttlMs = validateTtlOptions(ttlSeconds, ttlDays);
   if (ttlMs === undefined) return null;
   const targetMs = Date.parse(validFromIso) + ttlMs;
   const target = new Date(targetMs);
-  if (!Number.isFinite(targetMs) || Number.isNaN(target.getTime())) {
-    throw new ContextGraphError("TTL produces an out-of-range timestamp", "VALIDATION_ERROR", 400);
+  if (!Number.isFinite(targetMs) || targetMs > MAX_CANONICAL_ISO_MS || Number.isNaN(target.getTime())) {
+    throw new ContextGraphError(
+      "TTL produces a validTo timestamp outside supported UTC ISO range (year <= 9999)",
+      "VALIDATION_ERROR",
+      400,
+    );
   }
-  return target.toISOString();
+  const iso = target.toISOString();
+  if (!isValidIsoTimestamp(iso)) {
+    throw new ContextGraphError(
+      "TTL produces a validTo timestamp outside supported UTC ISO range (year <= 9999)",
+      "VALIDATION_ERROR",
+      400,
+    );
+  }
+  return iso;
 }
