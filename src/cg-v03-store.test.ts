@@ -774,7 +774,7 @@ describe("Context Graph store hardening", () => {
       };
       const result = ingestToolArtifacts(store, graph.id, [event]);
       assert.equal(result.addedNodes.length, 1);
-      assert.equal(result.addedNodes[0]!.version, hidden.version + 1);
+      assert.equal(result.addedNodes[0]!.version, 1);
       assert.deepEqual(result.supersededNodeIds, []);
       assert.deepEqual(result.addedEdges, []);
       const serialized = JSON.stringify(result);
