@@ -3,6 +3,17 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  canonicalizeIsoTimestamp,
+  compareTimestamps,
+  computeValidToFromTtl,
+  hasPrivateOrDeniedScope,
+  isNodeVisibleToScopes,
+  resolveAclPolicy,
+  validateTtlOptions,
+  type AclPolicyOptions,
+  type ResolvedAclPolicy,
+} from "./acl.ts";
+import {
   applyCorrectionsToNodeContent,
   decomposeDirectiveUtterance,
   formatStandaloneCorrectionContent,
@@ -10,6 +21,7 @@ import {
   parseKeyValueClause,
   type CorrectionOperation,
 } from "./correction.ts";
+import { assertSafeWriteContent, type SecurityGuardMetadata } from "./security-guard.ts";
 import {
   CONTEXT_TIERS,
   ContextGraphError,
@@ -26,11 +38,17 @@ import {
   type CreateGraphInput,
   type EdgeKind,
   type ExpandedNode,
+  type ExpandNodeOptions,
   type GraphEdge,
   type GraphNode,
   type GraphRecord,
   type GraphSnapshot,
+  type GraphSnapshotOptions,
   type GraphStats,
+  type GraphStatsOptions,
+  type ListEdgesFilter,
+  type ListNodesFilter,
+  type ToMermaidOptions,
   type ResolveConflictInput,
   type ResolveConflictResult,
   type TimelineQueryOptions,
@@ -50,6 +68,8 @@ import {
   type UpdateNodePatch,
 } from "./types.ts";
 import { countTokens, deriveStub, deriveSummary, embedText } from "./vector.ts";
+
+export { isNodeVisibleToScopes } from "./acl.ts";
 
 export const DEFAULT_BUDGET_TOKENS = 4096 as const;
 
@@ -182,18 +202,51 @@ function defaultAuthorityForKind(kind: NodeKind): "human_pinned" | "kb_verified"
     : "agent_proposal";
 }
 
-/** Returns whether a node may be observed by the requested viewer scopes. */
-export function isNodeVisibleToScopes(
-  node: Pick<GraphNode, "aclScopes">,
-  viewerScopes?: readonly string[],
-): boolean {
-  if (viewerScopes === undefined) return true;
-  if (node.aclScopes.length === 0 || viewerScopes.includes("*")) return true;
-  const allowed = new Set(viewerScopes);
-  return node.aclScopes.some((scope) => allowed.has(scope));
+const NON_CORRECTABLE_RESOURCE_PREFIX_RE = /^(?:file:|file_err:|cmd:|search:|system:)/;
+
+interface InternalAddNodeOptions {
+  skipAutoCorrection?: boolean;
+  explicitSupersedeIds?: string[];
+  skipResourceSupersession?: boolean;
+  skipSecurityGuard?: boolean;
+  mergeAccess?: { viewerScopes?: string[]; policy: ResolvedAclPolicy };
 }
 
-const NON_CORRECTABLE_RESOURCE_PREFIX_RE = /^(?:file:|file_err:|cmd:|search:|system:)/;
+function sharesProtectedScopes(
+  node: Pick<GraphNode, "aclScopes">,
+  incomingScopes: readonly string[],
+  policy: ResolvedAclPolicy,
+): boolean {
+  return node.aclScopes.every((value) => {
+    const scope = value.trim();
+    return incomingScopes.includes(scope) ||
+      !hasPrivateOrDeniedScope({ aclScopes: [scope] }, policy);
+  });
+}
+
+function validateAllowUntrustedContent(value: unknown): void {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new ContextGraphError("'allowUntrustedContent' must be a boolean", "VALIDATION_ERROR", 400);
+  }
+}
+
+function attachSecurityGuard(metadata: Record<string, unknown>, guard: SecurityGuardMetadata): void {
+  // Artifact ingestion can detect additional rules in the original, unabridged event.
+  const prior = metadata.securityGuard as Partial<SecurityGuardMetadata> | undefined;
+  const priorRules = prior?.untrustedContent === true && prior.injectionDetected === true &&
+    Array.isArray(prior.matchedRules)
+    ? prior.matchedRules.filter((rule) => typeof rule === "string")
+    : [];
+  metadata.securityGuard = {
+    ...guard,
+    matchedRules: [...new Set([...priorRules, ...guard.matchedRules])].sort(),
+  };
+}
+
+function edgesBetweenNodes(edges: GraphEdge[], nodes: GraphNode[]): GraphEdge[] {
+  const nodeIds = new Set(nodes.map((node) => node.id));
+  return edges.filter((edge) => nodeIds.has(edge.sourceId) && nodeIds.has(edge.targetId));
+}
 
 interface MatchedCorrectionTarget {
   node: GraphNode;
@@ -236,27 +289,6 @@ function scopeMatchesHint(node: GraphNode, scopeHint: string): boolean {
   return false;
 }
 
-const NAIVE_ISO_DATETIME_RE =
-  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
-
-function parseTimestampMs(value: string): number {
-  const trimmed = value.trim();
-  const normalized = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
-  if (NAIVE_ISO_DATETIME_RE.test(normalized)) {
-    return Date.parse(`${normalized}Z`);
-  }
-  return Date.parse(normalized);
-}
-
-function compareTimestamps(a: string, b: string): number {
-  const msA = parseTimestampMs(a);
-  const msB = parseTimestampMs(b);
-  if (Number.isFinite(msA) && Number.isFinite(msB)) {
-    return msA - msB;
-  }
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 function clampSalience(v: number): number {
   if (!Number.isFinite(v)) return 0.5;
   return Math.max(0, Math.min(1, v));
@@ -275,16 +307,22 @@ function sanitizeMermaidLabel(raw: string): string {
 export class GraphStore {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly aclPolicyOverride?: AclPolicyOptions;
   private closed = false;
   private txDepth = 0;
 
-  constructor(dbPath = ":memory:") {
+  constructor(dbPath = ":memory:", options?: { aclPolicy?: AclPolicyOptions }) {
+    this.aclPolicyOverride = options?.aclPolicy;
     this.dbPath = dbPath === ":memory:" ? ":memory:" : resolve(dbPath);
     if (this.dbPath !== ":memory:") {
       mkdirSync(dirname(this.dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(this.dbPath);
     this.initSchema();
+  }
+
+  getAclPolicy(): ResolvedAclPolicy {
+    return resolveAclPolicy(this.aclPolicyOverride);
   }
 
   private initSchema(): void {
@@ -607,8 +645,8 @@ export class GraphStore {
   }
 
   /** Read-only node expand. Does not write tokens, status, or frozen bytes. */
-  expandNode(graphId: string, nodeId: string): ExpandedNode {
-    const node = this.getNode(graphId, nodeId);
+  expandNode(graphId: string, nodeId: string, opts?: ExpandNodeOptions): ExpandedNode {
+    const node = this.getNode(graphId, nodeId, opts ?? {});
     return {
       nodeId: node.id,
       content: node.content,
@@ -618,7 +656,19 @@ export class GraphStore {
     };
   }
 
-  getNode(graphId: string, nodeId: string): GraphNode {
+  /** Direct lookup retains its legacy behavior unless ACL options are supplied. */
+  getNode(graphId: string, nodeId: string, opts?: ExpandNodeOptions): GraphNode {
+    const node = this.getNodeRaw(graphId, nodeId);
+    if (opts === undefined) return node;
+    const policy = this.getAclPolicy();
+    if (!isNodeVisibleToScopes(node, opts.viewerScopes, policy)) {
+      throw new NotFoundError(`Node '${nodeId}' not found in graph '${graphId}'`);
+    }
+    return this.redactHiddenSuccessor(node, opts.viewerScopes, policy);
+  }
+
+  /** Unfiltered lookup for trusted internal callers. */
+  getNodeRaw(graphId: string, nodeId: string): GraphNode {
     this.ensureGraphExists(graphId);
     const row = this.db
       .prepare("SELECT * FROM nodes WHERE graph_id = ? AND id = ?")
@@ -629,9 +679,17 @@ export class GraphStore {
     return this.hydrateNode(row);
   }
 
-  listNodes(
+  listNodes(graphId: string, filter?: ListNodesFilter): GraphNode[] {
+    const policy = this.getAclPolicy();
+    return this.listAllNodesRaw(graphId, filter)
+      .filter((node) => isNodeVisibleToScopes(node, filter?.viewerScopes, policy))
+      .map((node) => this.redactHiddenSuccessor(node, filter?.viewerScopes, policy));
+  }
+
+  /** Unfiltered listing for trusted internal callers. */
+  listAllNodesRaw(
     graphId: string,
-    filter?: { status?: NodeStatus; kind?: NodeKind; scope?: string; resourceKey?: string },
+    filter?: Omit<ListNodesFilter, "viewerScopes">,
   ): GraphNode[] {
     this.ensureGraphExists(graphId);
     const clauses = ["graph_id = ?"];
@@ -657,7 +715,16 @@ export class GraphStore {
     return rows.map((r) => this.hydrateNode(r));
   }
 
-  listEdges(graphId: string, filter?: { kind?: EdgeKind }): GraphEdge[] {
+  listEdges(graphId: string, filter?: ListEdgesFilter): GraphEdge[] {
+    const policy = this.getAclPolicy();
+    const nodes = this.listAllNodesRaw(graphId).filter(
+      (node) => isNodeVisibleToScopes(node, filter?.viewerScopes, policy),
+    );
+    return edgesBetweenNodes(this.listAllEdgesRaw(graphId, filter), nodes);
+  }
+
+  /** Unfiltered listing for trusted internal callers. */
+  listAllEdgesRaw(graphId: string, filter?: Omit<ListEdgesFilter, "viewerScopes">): GraphEdge[] {
     this.ensureGraphExists(graphId);
     if (filter?.kind) {
       const rows = this.db
@@ -669,6 +736,21 @@ export class GraphStore {
       .prepare("SELECT * FROM edges WHERE graph_id = ? ORDER BY created_at ASC, id ASC")
       .all(graphId) as unknown as RawEdgeRow[];
     return rows.map((r) => this.hydrateEdge(r));
+  }
+
+  private redactHiddenSuccessor(
+    node: GraphNode,
+    viewerScopes: string[] | undefined,
+    policy: ResolvedAclPolicy,
+  ): GraphNode {
+    if (!node.supersededBy) return node;
+    const successor = this.db
+      .prepare("SELECT acl_scopes_json FROM nodes WHERE graph_id = ? AND id = ?")
+      .get(node.graphId, node.supersededBy) as Pick<RawNodeRow, "acl_scopes_json"> | undefined;
+    const aclScopes = this.parseJsonArray(successor?.acl_scopes_json) as string[];
+    return isNodeVisibleToScopes({ aclScopes }, viewerScopes, policy)
+      ? node
+      : { ...node, supersededBy: null };
   }
 
   private getActiveTaskScope(graphId: string): string | null {
@@ -712,6 +794,8 @@ export class GraphStore {
     corrections: readonly CorrectionOperation[],
     preferredScope: string,
     activeTaskScope: string | null,
+    incomingAclScopes: readonly string[] = [],
+    policy = this.getAclPolicy(),
   ): MatchedCorrectionTarget[] {
     if (corrections.length === 0) return [];
     const activeRows = this.db
@@ -719,7 +803,7 @@ export class GraphStore {
       .all(graphId) as unknown as RawNodeRow[];
     const candidates = activeRows
       .map((r) => this.hydrateNode(r))
-      .filter(isEligibleCorrectionTarget);
+      .filter((node) => isEligibleCorrectionTarget(node) && sharesProtectedScopes(node, incomingAclScopes, policy));
     if (candidates.length === 0) return [];
 
     // Match each operation independently against active candidates, then aggregate per target node
@@ -845,7 +929,7 @@ export class GraphStore {
   private addNodeInternal(
     graphId: string,
     input: AddNodeInput,
-    internalOpts?: { skipAutoCorrection?: boolean; explicitSupersedeIds?: string[]; skipResourceSupersession?: boolean },
+    internalOpts?: InternalAddNodeOptions,
   ): { node: GraphNode; autoEdges: GraphEdge[]; supersededIds: string[] } {
     if (!NODE_KINDS.includes(input.kind)) {
       throw new ContextGraphError(`Invalid node kind '${String(input.kind)}'`, "VALIDATION_ERROR", 400);
@@ -874,6 +958,23 @@ export class GraphStore {
       throw new ContextGraphError(`Invalid onConflict '${String(input.onConflict)}'`, "VALIDATION_ERROR", 400);
     }
 
+    let metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
+    if (!internalOpts?.skipSecurityGuard) {
+      validateAllowUntrustedContent(input.allowUntrustedContent);
+      const guard = assertSafeWriteContent(
+        { content: input.content, summary: input.summary, stub: input.stub, metadata: input.metadata },
+        { allowUntrustedContent: input.allowUntrustedContent },
+      );
+      if (guard) attachSecurityGuard(metadata, guard);
+    }
+
+    const aclScopes = Array.isArray(input.aclScopes)
+      ? input.aclScopes
+          .filter((scope): scope is string => typeof scope === "string" && scope.trim().length > 0)
+          .map((scope) => scope.trim())
+      : [];
+    const mergeAccess = internalOpts?.mergeAccess;
+    const policy = mergeAccess?.policy ?? this.getAclPolicy();
     const seqRow = this.db
       .prepare("SELECT COALESCE(MAX(seq), 0) as max_seq, COALESCE(MAX(turn), 1) as max_turn FROM nodes WHERE graph_id = ?")
       .get(graphId) as { max_seq: number; max_turn: number };
@@ -904,6 +1005,12 @@ export class GraphStore {
         priorActiveForResource = this.db
           .prepare("SELECT * FROM nodes WHERE graph_id = ? AND resource_key = ? AND status = 'active' ORDER BY seq ASC")
           .all(graphId, resourceKey) as unknown as RawNodeRow[];
+        priorActiveForResource = priorActiveForResource.filter((row) => {
+          const candidate = { aclScopes: this.parseJsonArray(row.acl_scopes_json) as string[] };
+          return mergeAccess
+            ? isNodeVisibleToScopes(candidate, mergeAccess.viewerScopes, policy)
+            : sharesProtectedScopes(candidate, aclScopes, policy);
+        });
         activeHead = priorActiveForResource[priorActiveForResource.length - 1];
         if (activeHead && (input.expectedParentNodeId !== undefined || input.expectedVersion !== undefined)) {
           casConflict =
@@ -923,7 +1030,6 @@ export class GraphStore {
     let content = input.content;
     let salience = clampSalience(input.salience ?? DEFAULT_SALIENCE_BY_KIND[input.kind]);
     let scope = input.scope?.trim() || "global";
-    let metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
     const correctionSupersedeTargets: GraphNode[] = [];
 
     // Automatic conversational correction supersession for direct `addNode` / HTTP `/nodes` / MCP `cg_add_node`
@@ -948,6 +1054,8 @@ export class GraphStore {
           decomposed.corrections,
           scope,
           activeTaskScope,
+          aclScopes,
+          policy,
         );
         if (matchedTargets.length > 0) {
           const primary = matchedTargets[0]!;
@@ -1009,6 +1117,11 @@ export class GraphStore {
       }
     }
 
+    if (!internalOpts?.skipSecurityGuard && content !== input.content) {
+      const guard = assertSafeWriteContent({ content }, { allowUntrustedContent: input.allowUntrustedContent });
+      if (guard) attachSecurityGuard(metadata, guard);
+    }
+
     // Pre-compute bumped version across correction / explicit supersede targets so stub & version stay in sync
     for (const target of correctionSupersedeTargets) {
       if (target.version + 1 > version) {
@@ -1035,14 +1148,15 @@ export class GraphStore {
     const stubTokens = Math.max(1, countTokens(stub));
     const embedding = embedText(`${summary}\n${content}`, resourceKey);
     const now = new Date().toISOString();
-    const validFrom = input.validFrom ?? now;
-    const validTo = input.validTo ?? null;
+    const validFrom = input.validFrom === undefined ? now : canonicalizeIsoTimestamp(input.validFrom, "validFrom");
+    let validTo: string | null;
+    if (input.validTo === undefined) {
+      validTo = computeValidToFromTtl(validFrom, input.ttlSeconds, input.ttlDays);
+    } else {
+      validateTtlOptions(input.ttlSeconds, input.ttlDays);
+      validTo = input.validTo === null ? null : canonicalizeIsoTimestamp(input.validTo, "validTo");
+    }
     const authorId = input.authorId?.trim() || null;
-    const aclScopes = Array.isArray(input.aclScopes)
-      ? input.aclScopes
-          .filter((scope): scope is string => typeof scope === "string" && scope.trim().length > 0)
-          .map((scope) => scope.trim())
-      : [];
     const evidenceRefs = Array.isArray(input.evidenceRefs) ? input.evidenceRefs : [];
 
     this.db
@@ -1182,7 +1296,7 @@ export class GraphStore {
     }
 
     this.db.prepare("UPDATE graphs SET updated_at = ? WHERE id = ?").run(now, graphId);
-    return { node: this.getNode(graphId, id), autoEdges, supersededIds };
+    return { node: this.getNodeRaw(graphId, id), autoEdges, supersededIds };
   }
 
   addNode(graphId: string, input: AddNodeInput): GraphNode {
@@ -1191,7 +1305,12 @@ export class GraphStore {
   }
 
   updateNode(graphId: string, nodeId: string, patch: UpdateNodePatch): GraphNode {
-    const existing = this.getNode(graphId, nodeId);
+    const existing = this.getNodeRaw(graphId, nodeId);
+    validateAllowUntrustedContent(patch.allowUntrustedContent);
+    const guard = assertSafeWriteContent(
+      { content: patch.content, summary: patch.summary, stub: patch.stub, metadata: patch.metadata },
+      { allowUntrustedContent: patch.allowUntrustedContent },
+    );
     const content = patch.content ?? existing.content;
     const summary =
       patch.summary ??
@@ -1213,7 +1332,12 @@ export class GraphStore {
     }
     const scope = patch.scope?.trim() || existing.scope;
     const salience = patch.salience !== undefined ? clampSalience(patch.salience) : existing.salience;
-    const metadata = patch.metadata !== undefined ? { ...existing.metadata, ...patch.metadata } : existing.metadata;
+    const metadata = { ...existing.metadata, ...patch.metadata };
+    const existingGuard = existing.metadata.securityGuard as Partial<SecurityGuardMetadata> | undefined;
+    if (existingGuard?.untrustedContent === true && existingGuard.injectionDetected === true) {
+      metadata.securityGuard = existingGuard;
+    }
+    if (guard) attachSecurityGuard(metadata, guard);
     const embedding =
       patch.content !== undefined || patch.summary !== undefined
         ? embedText(`${summary}\n${content}`, existing.resourceKey)
@@ -1255,7 +1379,7 @@ export class GraphStore {
       );
 
     this.db.prepare("UPDATE graphs SET updated_at = ? WHERE id = ?").run(now, graphId);
-    return this.getNode(graphId, nodeId);
+    return this.getNodeRaw(graphId, nodeId);
   }
 
   deleteNode(graphId: string, nodeId: string): boolean {
@@ -1392,6 +1516,8 @@ export class GraphStore {
    */
   ingestTurn(graphId: string, input: IngestTurnInput): IngestTurnResult {
     this.ensureGraphExists(graphId);
+    const { allowUntrustedContent } = input;
+    validateAllowUntrustedContent(allowUntrustedContent);
     return this.runInTransaction(() => {
       const turnRow = this.db
         .prepare("SELECT COALESCE(MAX(turn), 0) as max_turn FROM nodes WHERE graph_id = ?")
@@ -1408,6 +1534,9 @@ export class GraphStore {
       const supersededSet = new Set<string>();
       const retractedIds: string[] = [];
 
+      const addTurnNode = (node: AddNodeInput, opts?: InternalAddNodeOptions) =>
+        this.addNodeInternal(graphId, { ...node, allowUntrustedContent }, opts);
+
       const recordAdded = (res: { node: GraphNode; autoEdges: GraphEdge[]; supersededIds: string[] }) => {
         addedNodes.push(res.node);
         addedEdges.push(...res.autoEdges);
@@ -1422,6 +1551,7 @@ export class GraphStore {
         switchedScope: string,
         taskName: string,
         turnNum: number,
+        guard: SecurityGuardMetadata | undefined,
       ): GraphNode | undefined => {
         const nowIso = new Date().toISOString();
         this.setActiveTaskScope(graphId, switchedScope, nowIso);
@@ -1436,8 +1566,7 @@ export class GraphStore {
           return this.hydrateNode(existingFrame);
         }
         return recordAdded(
-          this.addNodeInternal(
-            graphId,
+          addTurnNode(
             {
               turn: turnNum,
               kind: "task_frame",
@@ -1446,6 +1575,7 @@ export class GraphStore {
               tier: "stable_frame",
               content: `Task: ${taskName}`,
               resourceKey: "task_frame:active",
+              metadata: guard ? { securityGuard: guard } : undefined,
             },
             { skipAutoCorrection: true },
           ),
@@ -1477,10 +1607,17 @@ export class GraphStore {
           return false;
         }
 
+        const guard = assertSafeWriteContent({ content: text }, { allowUntrustedContent });
+        const addDecomposedNode = (node: AddNodeInput, opts: InternalAddNodeOptions) => {
+          if (guard) {
+            node.metadata = { ...node.metadata, securityGuard: guard };
+          }
+          return addTurnNode(node, opts);
+        };
         let effectiveScope = opts.baseScope;
         if (dec.switchedScope && dec.switchedTaskName) {
           effectiveScope = dec.switchedScope;
-          upsertActiveTaskFrame(dec.switchedScope, dec.switchedTaskName, opts.turn);
+          upsertActiveTaskFrame(dec.switchedScope, dec.switchedTaskName, opts.turn, guard);
         } else if (!explicitScope && activeTaskScope) {
           effectiveScope = activeTaskScope;
         }
@@ -1496,8 +1633,7 @@ export class GraphStore {
               ? `constraint:${effectiveScope}:${dir.attributeKey}`
               : null;
           recordAdded(
-            this.addNodeInternal(
-              graphId,
+            addDecomposedNode(
               {
                 turn: opts.turn,
                 kind: dir.kind,
@@ -1556,8 +1692,7 @@ export class GraphStore {
                   ? `constraint:${targetScope}:${targetKv.normalizedField}`
                   : null;
               recordAdded(
-                this.addNodeInternal(
-                  graphId,
+                addDecomposedNode(
                   {
                     turn: opts.turn,
                     kind: promotedKind,
@@ -1600,8 +1735,7 @@ export class GraphStore {
                 ? `constraint:${standaloneScope}:${standaloneKv.normalizedField}`
                 : null;
             recordAdded(
-              this.addNodeInternal(
-                graphId,
+              addDecomposedNode(
                 {
                   turn: opts.turn,
                   kind: standaloneKind,
@@ -1624,8 +1758,7 @@ export class GraphStore {
         // 3. Preserve any non-directive, non-ack residual user text (e.g. questions)
         if (dec.residualClauses.length > 0) {
           recordAdded(
-            this.addNodeInternal(
-              graphId,
+            addDecomposedNode(
               {
                 turn: opts.turn,
                 kind: opts.defaultKind,
@@ -1646,7 +1779,7 @@ export class GraphStore {
 
       if (input.system) {
         recordAdded(
-          this.addNodeInternal(graphId, {
+          addTurnNode({
             turn,
             kind: "system",
             role: "system",
@@ -1660,7 +1793,7 @@ export class GraphStore {
 
       if (input.goal) {
         recordAdded(
-          this.addNodeInternal(graphId, {
+          addTurnNode({
             turn,
             kind: "goal",
             role: "user",
@@ -1686,7 +1819,7 @@ export class GraphStore {
           });
         if (!decomposedHandled) {
           recordAdded(
-            this.addNodeInternal(graphId, {
+            addTurnNode({
               id: item.id,
               turn,
               kind: "constraint",
@@ -1702,7 +1835,7 @@ export class GraphStore {
 
       if (input.taskFrame) {
         const frameNode = recordAdded(
-          this.addNodeInternal(graphId, {
+          addTurnNode({
             id: input.taskFrame.id,
             turn,
             kind: "task_frame",
@@ -1730,7 +1863,7 @@ export class GraphStore {
         });
         if (!handled) {
           recordAdded(
-            this.addNodeInternal(graphId, {
+            addTurnNode({
               turn,
               kind: "fact",
               role: "user",
@@ -1747,7 +1880,7 @@ export class GraphStore {
       for (const f of input.facts ?? []) {
         const item = typeof f === "string" ? { content: f } : f;
         recordAdded(
-          this.addNodeInternal(graphId, {
+          addTurnNode({
             id: item.id,
             turn,
             kind: "fact",
@@ -1764,7 +1897,7 @@ export class GraphStore {
 
       for (const d of input.decisions ?? []) {
         recordAdded(
-          this.addNodeInternal(graphId, {
+          addTurnNode({
             id: d.id,
             turn,
             kind: "decision",
@@ -1786,7 +1919,7 @@ export class GraphStore {
       for (const art of input.artifacts ?? []) {
         const normPath = art.path.replace(/^\.\//, "").trim();
         recordAdded(
-          this.addNodeInternal(graphId, {
+          addTurnNode({
             id: art.id,
             turn,
             kind: "artifact",
@@ -1812,8 +1945,16 @@ export class GraphStore {
           /^(read|write|edit|view|cat|create)/i.test(tc.toolName);
         const resourceKey =
           tc.resourceKey ?? (isFileArtifact && tc.path ? `file:${tc.path.replace(/^\.\//, "")}` : null);
+        const metadata = {
+          toolName: tc.toolName,
+          args: tc.args ?? {},
+          isError: Boolean(tc.isError),
+          ...(tc.metadata ?? {}),
+        };
+        const guard = assertSafeWriteContent({ args: tc.args }, { allowUntrustedContent });
+        if (guard) attachSecurityGuard(metadata, guard);
         recordAdded(
-          this.addNodeInternal(graphId, {
+          addTurnNode({
             id: tc.id,
             turn,
             kind: isFileArtifact ? "artifact" : "observation",
@@ -1826,19 +1967,14 @@ export class GraphStore {
             resourceKey,
             dependsOn: tc.dependsOn,
             scopedTo,
-            metadata: {
-              toolName: tc.toolName,
-              args: tc.args ?? {},
-              isError: Boolean(tc.isError),
-              ...(tc.metadata ?? {}),
-            },
+            metadata,
           }),
         );
       }
 
       if (input.assistantMessage) {
         recordAdded(
-          this.addNodeInternal(graphId, {
+          addTurnNode({
             turn,
             kind: "fact",
             role: "assistant",
@@ -1875,7 +2011,7 @@ export class GraphStore {
           });
         if (!rawHandled) {
           recordAdded(
-            this.addNodeInternal(graphId, {
+            addTurnNode({
               id: raw.id,
               turn,
               kind: inferredKind,
@@ -1893,7 +2029,7 @@ export class GraphStore {
 
       for (const sum of input.summaries ?? []) {
         recordAdded(
-          this.addNodeInternal(graphId, {
+          addTurnNode({
             id: sum.id,
             turn,
             kind: "summary",
@@ -1973,9 +2109,10 @@ export class GraphStore {
   }
 
   queryTimeline(graphId: string, opts: TimelineQueryOptions = {}): TimelineEntry[] {
-    const nodes = this.listNodes(graphId).filter((node) => {
+    const policy = this.getAclPolicy();
+    const nodes = this.listAllNodesRaw(graphId).filter((node) => {
       if (opts.resourceKey !== undefined && node.resourceKey !== opts.resourceKey) return false;
-      if (!isNodeVisibleToScopes(node, opts.viewerScopes)) return false;
+      if (!isNodeVisibleToScopes(node, opts.viewerScopes, policy)) return false;
       if (opts.asOfValidTime !== undefined) {
         const startsBy = compareTimestamps(node.validFrom, opts.asOfValidTime) <= 0;
         const endsAfter =
@@ -1991,11 +2128,14 @@ export class GraphStore {
       }
       return true;
     });
-    return nodes.sort((a, b) => compareTimestamps(a.validFrom, b.validFrom) || compareTimestamps(a.recordedAt, b.recordedAt) || a.seq - b.seq);
+    return nodes
+      .sort((a, b) => compareTimestamps(a.validFrom, b.validFrom) || compareTimestamps(a.recordedAt, b.recordedAt) || a.seq - b.seq)
+      .map((node) => this.redactHiddenSuccessor(node, opts.viewerScopes, policy));
   }
 
   forkGraph(parentGraphId: string, input: ForkGraphInput = {}): ForkGraphResult {
     const parent = this.getGraph(parentGraphId);
+    const policy = this.getAclPolicy();
     return this.runInTransaction(() => {
       const child = this.createGraph({
         id: input.id ?? input.graphId ?? input.childGraphId,
@@ -2004,12 +2144,12 @@ export class GraphStore {
         defaultBudget: parent.defaultBudget,
         metadata: { forkedFromGraphId: parentGraphId },
       });
-      const sourceNodes = this.listNodes(parentGraphId).filter((node) =>
-        node.status === "active" && isNodeVisibleToScopes(node, input.viewerScopes) &&
+      const sourceNodes = this.listAllNodesRaw(parentGraphId, { status: "active" }).filter((node) =>
+        isNodeVisibleToScopes(node, input.viewerScopes, policy) &&
         ((node.tier === "pinned_prefix" || node.tier === "stable_frame") ||
           (input.scope !== undefined && node.scope === input.scope)),
       );
-      const nodeIdMap: Record<string, string> = {};
+      const idMap = new Map<string, string>();
       for (const source of sourceNodes) {
         const metadata = {
           ...source.metadata,
@@ -2038,12 +2178,12 @@ export class GraphStore {
           validTo: source.validTo,
           evidenceRefs: source.evidenceRefs,
           metadata,
-        }, { skipAutoCorrection: true });
-        nodeIdMap[source.id] = copied.node.id;
+        }, { skipAutoCorrection: true, skipSecurityGuard: true });
+        idMap.set(source.id, copied.node.id);
       }
-      for (const edge of this.listEdges(parentGraphId)) {
-        const sourceId = nodeIdMap[edge.sourceId];
-        const targetId = nodeIdMap[edge.targetId];
+      for (const edge of this.listAllEdgesRaw(parentGraphId)) {
+        const sourceId = idMap.get(edge.sourceId);
+        const targetId = idMap.get(edge.targetId);
         if (!sourceId || !targetId) continue;
         this.addEdgeInternal(child.id, {
           sourceId, targetId, kind: edge.kind, weight: edge.weight, metadata: edge.metadata,
@@ -2055,8 +2195,8 @@ export class GraphStore {
         graphId: graph.id,
         childGraph: graph,
         childGraphId: graph.id,
-        nodeIdMap,
-        copiedNodeIds: Object.values(nodeIdMap),
+        nodeIdMap: Object.fromEntries(idMap),
+        copiedNodeIds: [...idMap.values()],
       };
     });
   }
@@ -2064,11 +2204,12 @@ export class GraphStore {
   mergeGraph(targetGraphId: string, input: MergeGraphInput): MergeGraphResult {
     this.ensureGraphExists(targetGraphId);
     this.ensureGraphExists(input.sourceGraphId);
+    const policy = this.getAclPolicy();
     return this.runInTransaction(() => {
-      const sourceNodes = this.listNodes(input.sourceGraphId).filter(
-        (node) => node.status === "active" && isNodeVisibleToScopes(node, input.viewerScopes),
+      const sourceNodes = this.listAllNodesRaw(input.sourceGraphId, { status: "active" }).filter(
+        (node) => isNodeVisibleToScopes(node, input.viewerScopes, policy),
       );
-      const targetNodes = this.listNodes(targetGraphId);
+      const targetNodes = this.listAllNodesRaw(targetGraphId);
       const targetById = new Map(targetNodes.map((node) => [node.id, node]));
       const addedNodes: GraphNode[] = [];
       const skippedNodeIds: string[] = [];
@@ -2077,14 +2218,19 @@ export class GraphStore {
       const idMap = new Map<string, string>();
       for (const source of sourceNodes) {
         const originId = typeof source.metadata.originNodeId === "string" ? source.metadata.originNodeId : null;
-        const origin = originId ? targetById.get(originId) : undefined;
+        const targetOrigin = originId ? targetById.get(originId) : undefined;
+        const origin = targetOrigin && isNodeVisibleToScopes(targetOrigin, input.viewerScopes, policy)
+          ? targetOrigin
+          : undefined;
+        const hiddenOrigin = targetOrigin !== undefined && origin === undefined;
+        const originVersion = typeof source.metadata.originVersion === "number" ? source.metadata.originVersion : undefined;
         const originContent = typeof source.metadata.originContent === "string"
           ? source.metadata.originContent
           : origin?.content;
         const childUnchanged = Boolean(
           originId &&
-          typeof source.metadata.originVersion === "number" &&
-          source.version === source.metadata.originVersion &&
+          originVersion !== undefined &&
+          source.version === originVersion &&
           originContent === source.content,
         );
         if (childUnchanged && origin) {
@@ -2095,6 +2241,16 @@ export class GraphStore {
         const newId = targetById.has(source.id) || originId === source.id
           ? `merge_${source.id}_${randomUUID().slice(0, 8)}`
           : source.id;
+        const metadata: Record<string, unknown> = {
+          ...source.metadata,
+          mergedFromGraphId: input.sourceGraphId,
+          originNodeId: originId ?? source.id,
+        };
+        if (hiddenOrigin) {
+          metadata.originNodeId = source.id;
+          delete metadata.originContent;
+          delete metadata.originVersion;
+        }
         const addInput: AddNodeInput = {
           id: newId,
           turn: source.turn,
@@ -2113,18 +2269,22 @@ export class GraphStore {
           validFrom: source.validFrom,
           validTo: source.validTo,
           evidenceRefs: source.evidenceRefs,
-          expectedParentNodeId: originId ?? undefined,
-          expectedVersion: typeof source.metadata.originVersion === "number" ? source.metadata.originVersion : undefined,
+          expectedParentNodeId: hiddenOrigin ? undefined : originId ?? undefined,
+          expectedVersion: hiddenOrigin ? undefined : originVersion,
           onConflict: "fork_conflict",
-          metadata: { ...source.metadata, mergedFromGraphId: input.sourceGraphId, originNodeId: originId ?? source.id },
+          metadata,
         };
-        const result = this.addNodeInternal(targetGraphId, addInput);
+        const result = this.addNodeInternal(targetGraphId, addInput, {
+          skipAutoCorrection: true,
+          skipSecurityGuard: true,
+          mergeAccess: { viewerScopes: input.viewerScopes, policy },
+        });
         addedNodes.push(result.node);
         idMap.set(source.id, result.node.id);
         addedEdges.push(...result.autoEdges);
         conflicts.push(...result.autoEdges.filter((edge) => edge.kind === "conflicts_with"));
       }
-      for (const edge of this.listEdges(input.sourceGraphId)) {
+      for (const edge of this.listAllEdgesRaw(input.sourceGraphId)) {
         if (edge.kind === "supersedes" || edge.kind === "conflicts_with") continue;
         const sourceId = idMap.get(edge.sourceId);
         const targetId = idMap.get(edge.targetId);
@@ -2148,13 +2308,14 @@ export class GraphStore {
   exportKnowledgeBundle(graphId: string, opts: KnowledgeBundleOptions = {}): KnowledgeBundle {
     const allowedKinds = new Set(opts.kinds ?? ["decision", "fact", "artifact", "constraint"]);
     const minRank = AUTHORITY_RANK[opts.minAuthority ?? "agent_proposal"] ?? 1;
-    const nodes = this.listNodes(graphId).filter((node) =>
-      node.status === "active" && allowedKinds.has(node.kind) &&
-      (AUTHORITY_RANK[node.authority] ?? 1) >= minRank && isNodeVisibleToScopes(node, opts.viewerScopes),
+    const policy = this.getAclPolicy();
+    const nodes = this.listAllNodesRaw(graphId, { status: "active" }).filter((node) =>
+      allowedKinds.has(node.kind) && (AUTHORITY_RANK[node.authority] ?? 1) >= minRank &&
+      isNodeVisibleToScopes(node, opts.viewerScopes, policy),
     );
     const nodeSet = new Set(nodes.map((node) => node.id));
     const dependsOn = new Map<string, string[]>();
-    for (const edge of this.listEdges(graphId, { kind: "depends_on" })) {
+    for (const edge of this.listAllEdgesRaw(graphId, { kind: "depends_on" })) {
       if (!nodeSet.has(edge.sourceId)) continue;
       const list = dependsOn.get(edge.sourceId) ?? [];
       if (nodeSet.has(edge.targetId)) list.push(edge.targetId);
@@ -2180,9 +2341,15 @@ export class GraphStore {
     return { graphId, generatedAt: new Date().toISOString(), items, markdown, summary: markdown };
   }
 
-  getStats(graphId: string): GraphStats {
-    const nodes = this.listNodes(graphId);
-    const edges = this.listEdges(graphId);
+  getStats(graphId: string, opts?: GraphStatsOptions): GraphStats {
+    const policy = this.getAclPolicy();
+    const nodes = this.listAllNodesRaw(graphId).filter(
+      (node) => isNodeVisibleToScopes(node, opts?.viewerScopes, policy),
+    );
+    return this.computeStats(nodes, edgesBetweenNodes(this.listAllEdgesRaw(graphId), nodes));
+  }
+
+  private computeStats(nodes: GraphNode[], edges: GraphEdge[]): GraphStats {
     let activeNodes = 0;
     let supersededNodes = 0;
     let retractedNodes = 0;
@@ -2221,24 +2388,42 @@ export class GraphStore {
     };
   }
 
-  getGraphSnapshot(graphId: string): GraphSnapshot {
+  getGraphSnapshot(graphId: string, opts?: GraphSnapshotOptions): GraphSnapshot {
     const graph = this.getGraph(graphId);
-    const nodes = this.listNodes(graphId);
-    const edges = this.listEdges(graphId);
-    const stats = this.getStats(graphId);
-    return { graph, stats, nodes, edges };
+    const allNodes = this.listAllNodesRaw(graphId);
+    const policy = this.getAclPolicy();
+    const visibleNodes = allNodes.filter((node) => isNodeVisibleToScopes(node, opts?.viewerScopes, policy));
+    const edges = edgesBetweenNodes(this.listAllEdgesRaw(graphId), visibleNodes);
+    const stats = this.computeStats(visibleNodes, edges);
+    if (visibleNodes.length === allNodes.length) {
+      return { graph, stats, nodes: visibleNodes, edges };
+    }
+    const visibleIds = new Set(visibleNodes.map((node) => node.id));
+    const nodes = visibleNodes.map((node) =>
+      node.supersededBy && !visibleIds.has(node.supersededBy) ? { ...node, supersededBy: null } : node,
+    );
+    // Tokens from an earlier compile may encode a wider view than this snapshot.
+    return { graph: { ...graph, lastCompiledTokenIds: [] }, stats, nodes, edges };
+  }
+
+  /** Unfiltered snapshot for trusted internal callers such as the compiler. */
+  getRawGraphSnapshot(graphId: string): GraphSnapshot {
+    const graph = this.getGraph(graphId);
+    const nodes = this.listAllNodesRaw(graphId);
+    const edges = this.listAllEdgesRaw(graphId);
+    return { graph, stats: this.computeStats(nodes, edges), nodes, edges };
   }
 
   /**
    * Exports the Property DAG topology as a GitHub-Flavored Mermaid flowchart.
    */
-  toMermaid(graphId: string, options?: { includeInactive?: boolean }): string {
+  toMermaid(graphId: string, options?: ToMermaidOptions): string {
     const includeInactive = options?.includeInactive ?? true;
-    const nodes = this.listNodes(graphId).filter((n) => includeInactive || n.status === "active");
-    const nodeIdSet = new Set(nodes.map((n) => n.id));
-    const edges = this.listEdges(graphId).filter(
-      (e) => nodeIdSet.has(e.sourceId) && nodeIdSet.has(e.targetId),
+    const policy = this.getAclPolicy();
+    const nodes = this.listAllNodesRaw(graphId, { status: includeInactive ? undefined : "active" }).filter(
+      (node) => isNodeVisibleToScopes(node, options?.viewerScopes, policy),
     );
+    const edges = edgesBetweenNodes(this.listAllEdgesRaw(graphId), nodes);
 
     const safeId = (id: string) => `N_${id.replace(/[^A-Za-z0-9_]/g, "_")}`;
 

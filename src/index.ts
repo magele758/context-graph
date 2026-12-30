@@ -1,4 +1,6 @@
 export * from "./types.ts";
+export * from "./acl.ts";
+export * from "./security-guard.ts";
 export * from "./vector.ts";
 export * from "./excerpt.ts";
 export * from "./correction.ts";
