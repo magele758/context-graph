@@ -8,6 +8,7 @@ import {
   mergeAclPolicy,
   validateTtlOptions,
   type AclPolicyOptions,
+  type ResolvedAclPolicy,
 } from "./acl.ts";
 import {
   ingestToolArtifacts,
@@ -17,7 +18,7 @@ import {
 } from "./artifact-engine.ts";
 import { runBenchmark } from "./benchmark.ts";
 import { compileContext, validateCompileOptions } from "./compiler.ts";
-import { GraphStore } from "./graph-store.ts";
+import { GraphStore, runWithScopedAclPolicy } from "./graph-store.ts";
 import { handleMcpJsonRpc, type JsonRpcResponse } from "./mcp.ts";
 import {
   ConflictError,
@@ -509,17 +510,48 @@ function validateInlineNodeEdgeTargets(body: Record<string, unknown>): string[] 
   return targets;
 }
 
+const WRAPPED_STORE_META = new WeakMap<
+  GraphStore,
+  { target: GraphStore; aclPolicies: readonly AclPolicyOptions[] }
+>();
+
 function applyServerAclPolicy(store: GraphStore, aclPolicy: AclPolicyOptions): GraphStore {
-  const getAclPolicy = () => mergeAclPolicy(store.getAclPolicy(), aclPolicy);
-  return new Proxy(store, {
-    get(target, prop, receiver) {
-      if (prop === "getAclPolicy") return getAclPolicy;
-      return Reflect.get(target, prop, receiver);
+  const existing = WRAPPED_STORE_META.get(store);
+  const targetStore = existing ? existing.target : store;
+  const aclPolicies = existing ? [...existing.aclPolicies, aclPolicy] : [aclPolicy];
+  const mergeAll = (base: ResolvedAclPolicy): ResolvedAclPolicy =>
+    aclPolicies.reduce<ResolvedAclPolicy>((acc, policy) => mergeAclPolicy(acc, policy), base);
+  let activeDepth = 0;
+  const withMergedAcl = <T>(fn: () => T): T => {
+    if (activeDepth > 0) return fn();
+    activeDepth++;
+    try {
+      return runWithScopedAclPolicy(targetStore, aclPolicies, fn);
+    } finally {
+      activeDepth--;
+    }
+  };
+  const wrapped = new Proxy(targetStore, {
+    get(target, prop) {
+      const ownDesc = Object.getOwnPropertyDescriptor(target, prop);
+      if (ownDesc && !ownDesc.configurable && !ownDesc.writable && "value" in ownDesc) {
+        return ownDesc.value;
+      }
+      if (prop === "getAclPolicy") {
+        return () => mergeAll(withMergedAcl(() => target.getAclPolicy()));
+      }
+      const value = withMergedAcl(() => Reflect.get(target, prop, target));
+      if (typeof value !== "function") {
+        return value;
+      }
+      return (...args: unknown[]) => withMergedAcl(() => Reflect.apply(value, target, args));
     },
     set(target, prop, value) {
-      return Reflect.set(target, prop, value);
+      return withMergedAcl(() => Reflect.set(target, prop, value, target));
     },
   });
+  WRAPPED_STORE_META.set(wrapped, { target: targetStore, aclPolicies });
+  return wrapped;
 }
 
 function validateAddNodeV03Fields(body: Record<string, unknown>): void {
@@ -803,7 +835,7 @@ export function createContextGraphServer(
             }
           }
           try {
-            const { id } = store.addNode(graphId, body as unknown as AddNodeInput);
+            const { id } = store.addNode(graphId, body as unknown as AddNodeInput, { viewerScopes });
             const node = findVisibleNode(store, graphId, id, viewerScopes) ?? { id };
             sendJson(res, 201, { ok: true, node }, origin);
           } catch (err) {
@@ -891,13 +923,17 @@ export function createContextGraphServer(
             body.compileOptions !== undefined
               ? validateCompileOptions(body.compileOptions)
               : undefined;
+          const effectiveViewerScopes = ingestOpts.viewerScopes ?? viewerScopes;
 
-          const ingested = ingestToolArtifacts(store, graphId, events, ingestOpts);
+          const ingested = ingestToolArtifacts(store, graphId, events, {
+            ...ingestOpts,
+            ...(effectiveViewerScopes !== undefined ? { viewerScopes: effectiveViewerScopes } : {}),
+          });
           const pruned = body.prune === true ? pruneTrajectoryEvents(events) : undefined;
           const compiled =
             body.compile === true
               ? compileContext(store, {
-                  ...(viewerScopes !== undefined ? { viewerScopes } : {}),
+                  ...(effectiveViewerScopes !== undefined ? { viewerScopes: effectiveViewerScopes } : {}),
                   ...(validatedCompileOpts ?? {}),
                   graphId,
                 })

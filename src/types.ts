@@ -582,6 +582,7 @@ export interface IngestArtifactsOptions {
   graphName?: string;
   responseMode?: IngestResponseMode;
   allowUntrustedContent?: boolean;
+  viewerScopes?: string[];
 }
 
 export interface IngestArtifactsResult {

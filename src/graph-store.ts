@@ -8,7 +8,9 @@ import {
   computeValidToFromTtl,
   hasPrivateOrDeniedScope,
   isNodeVisibleToScopes,
+  mergeAclPolicy,
   resolveAclPolicy,
+  scopeMatchesPattern,
   validateTtlOptions,
   type AclPolicyOptions,
   type ResolvedAclPolicy,
@@ -218,6 +220,15 @@ interface InternalAddNodeOptions {
   enforceEdgeVisibility?: boolean;
 }
 
+function normalizeScopeSet(scopes: readonly string[]): string[] {
+  const normalized = new Set<string>();
+  for (const value of scopes) {
+    const scope = value.trim();
+    if (scope) normalized.add(scope);
+  }
+  return [...normalized].sort();
+}
+
 function sharesProtectedScopes(
   node: Pick<GraphNode, "aclScopes">,
   incomingScopes: readonly string[],
@@ -228,6 +239,75 @@ function sharesProtectedScopes(
     return incomingScopes.includes(scope) ||
       !hasPrivateOrDeniedScope({ aclScopes: [scope] }, policy);
   });
+}
+
+function canCopyAclInto(
+  source: Pick<GraphNode, "aclScopes">,
+  destScopes: readonly string[],
+  policy: ResolvedAclPolicy,
+): boolean {
+  const sourceScopes = normalizeScopeSet(source.aclScopes);
+  if (sourceScopes.length === 0) return true;
+  const destNormalized = normalizeScopeSet(destScopes);
+  if (destNormalized.length === 0) return false;
+  let sourceHasProtected = false;
+  for (const scope of sourceScopes) {
+    if (hasPrivateOrDeniedScope({ aclScopes: [scope] }, policy)) {
+      sourceHasProtected = true;
+      if (!destNormalized.includes(scope)) return false;
+    }
+  }
+  if (!sourceHasProtected) {
+    return destNormalized.every((destScope) =>
+      sourceScopes.some((sourceScope) => scopeMatchesPattern(sourceScope, destScope)),
+    );
+  }
+  return true;
+}
+
+const scopedAclPolicies = new WeakMap<GraphStore, Array<(base: ResolvedAclPolicy) => ResolvedAclPolicy>>();
+
+export function runWithScopedAclPolicy<T>(
+  store: GraphStore,
+  aclPolicies: readonly AclPolicyOptions[],
+  fn: () => T,
+): T {
+  const mergeAll = (base: ResolvedAclPolicy): ResolvedAclPolicy =>
+    aclPolicies.reduce<ResolvedAclPolicy>((acc, policy) => mergeAclPolicy(acc, policy), base);
+  const ownDesc = Object.getOwnPropertyDescriptor(store, "getAclPolicy");
+  const canOverrideOwn = ownDesc ? ownDesc.configurable === true : Object.isExtensible(store);
+  if (canOverrideOwn) {
+    const baseGetAclPolicy = store.getAclPolicy;
+    Object.defineProperty(store, "getAclPolicy", {
+      value(this: GraphStore): ResolvedAclPolicy {
+        return mergeAll(baseGetAclPolicy.call(this));
+      },
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    try {
+      return fn();
+    } finally {
+      if (ownDesc) {
+        Object.defineProperty(store, "getAclPolicy", ownDesc);
+      } else {
+        delete (store as { getAclPolicy?: unknown }).getAclPolicy;
+      }
+    }
+  }
+  let stack = scopedAclPolicies.get(store);
+  if (!stack) {
+    stack = [];
+    scopedAclPolicies.set(store, stack);
+  }
+  stack.push(mergeAll);
+  try {
+    return fn();
+  } finally {
+    stack.pop();
+    if (stack.length === 0) scopedAclPolicies.delete(store);
+  }
 }
 
 function validateAllowUntrustedContent(value: unknown): void {
@@ -328,7 +408,14 @@ export class GraphStore {
   }
 
   getAclPolicy(): ResolvedAclPolicy {
-    return resolveAclPolicy(this.aclPolicyOverride);
+    let policy = resolveAclPolicy(this.aclPolicyOverride);
+    const overrides = scopedAclPolicies.get(this);
+    if (overrides) {
+      for (const merge of overrides) {
+        policy = merge(policy);
+      }
+    }
+    return policy;
   }
 
   private initSchema(): void {
@@ -803,6 +890,7 @@ export class GraphStore {
     incomingAclScopes: readonly string[] = [],
     policy = this.getAclPolicy(),
     viewerAccess?: ViewerAccessContext,
+    inheritTargetAcl = false,
   ): MatchedCorrectionTarget[] {
     if (corrections.length === 0) return [];
     const activeRows = this.db
@@ -810,12 +898,16 @@ export class GraphStore {
       .all(graphId) as unknown as RawNodeRow[];
     const candidates = activeRows
       .map((r) => this.hydrateNode(r))
-      .filter((node) =>
-        isEligibleCorrectionTarget(node) &&
-        (viewerAccess
-          ? isNodeVisibleToScopes(node, viewerAccess.viewerScopes, viewerAccess.policy)
-          : sharesProtectedScopes(node, incomingAclScopes, policy)),
-      );
+      .filter((node) => {
+        if (!isEligibleCorrectionTarget(node)) return false;
+        if (viewerAccess && !isNodeVisibleToScopes(node, viewerAccess.viewerScopes, viewerAccess.policy)) {
+          return false;
+        }
+        if (inheritTargetAcl) {
+          return viewerAccess ? true : sharesProtectedScopes(node, incomingAclScopes, policy);
+        }
+        return canCopyAclInto(node, incomingAclScopes, policy);
+      });
     if (candidates.length === 0) return [];
 
     // Match each operation independently against active candidates, then aggregate per target node
@@ -1313,9 +1405,17 @@ export class GraphStore {
     return { node: this.getNodeRaw(graphId, id), autoEdges, supersededIds };
   }
 
-  addNode(graphId: string, input: AddNodeInput): GraphNode {
+  addNode(graphId: string, input: AddNodeInput, opts?: ExpandNodeOptions): GraphNode {
     this.ensureGraphExists(graphId);
-    return this.runInTransaction(() => this.addNodeInternal(graphId, input).node);
+    const viewerAccess: ViewerAccessContext | undefined =
+      opts !== undefined ? { viewerScopes: opts.viewerScopes, policy: this.getAclPolicy() } : undefined;
+    return this.runInTransaction(() =>
+      this.addNodeInternal(
+        graphId,
+        input,
+        viewerAccess ? { viewerAccess, enforceEdgeVisibility: true } : undefined,
+      ).node,
+    );
   }
 
   updateNode(graphId: string, nodeId: string, patch: UpdateNodePatch): GraphNode {
@@ -1716,26 +1816,31 @@ export class GraphStore {
             [],
             policy,
             viewerAccess,
+            true,
           );
           if (matchedTargets.length > 0) {
-            // Group targets producing identical patched text to avoid duplicate replacement nodes
+            // Group targets producing identical patched text AND identical ACL scopes
+            // so protected targets never leak into public or differently-scoped nodes.
             const grouped = new Map<
               string,
-              { primary: GraphNode; updatedContent: string; targetIds: string[] }
+              { primary: GraphNode; updatedContent: string; targetIds: string[]; aclScopes: string[] }
             >();
             for (const mt of matchedTargets) {
               const norm = normalizeMatchKey(mt.updatedContent);
-              const existing = grouped.get(norm);
+              const aclScopes = normalizeScopeSet(mt.node.aclScopes);
+              const groupKey = `${norm}\0${JSON.stringify(aclScopes)}`;
+              const existing = grouped.get(groupKey);
               if (existing) {
                 existing.targetIds.push(mt.node.id);
                 if (TIER_PRIORITY[mt.node.tier] > TIER_PRIORITY[existing.primary.tier]) {
                   existing.primary = mt.node;
                 }
               } else {
-                grouped.set(norm, {
+                grouped.set(groupKey, {
                   primary: mt.node,
                   updatedContent: mt.updatedContent,
                   targetIds: [mt.node.id],
+                  aclScopes,
                 });
               }
             }
@@ -1762,6 +1867,7 @@ export class GraphStore {
                     salience: Math.max(opts.defaultSalience ?? DEFAULT_SALIENCE_BY_KIND[promotedKind], primary.salience),
                     content: grp.updatedContent,
                     resourceKey: primary.resourceKey ?? fallbackRk,
+                    aclScopes: [...grp.aclScopes],
                     metadata: {
                       autoSupersededCorrection: true,
                       originalCorrectionText: op.rawClause,
@@ -1771,6 +1877,7 @@ export class GraphStore {
                   {
                     skipAutoCorrection: true,
                     explicitSupersedeIds: grp.targetIds,
+                    skipResourceSupersession: true,
                   },
                 ),
               );

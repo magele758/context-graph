@@ -229,6 +229,7 @@ export function validateIngestArtifactsOptions(
     ...(raw.autoCreate !== undefined ? { autoCreate: raw.autoCreate } : {}),
     ...(raw.graphName !== undefined ? { graphName: raw.graphName } : {}),
     ...(raw.responseMode !== undefined ? { responseMode: raw.responseMode } : {}),
+    ...(raw.viewerScopes !== undefined ? { viewerScopes: raw.viewerScopes } : {}),
   };
 
   if (merged.scope !== undefined && typeof merged.scope !== "string") {
@@ -304,6 +305,23 @@ export function validateIngestArtifactsOptions(
     );
   }
 
+  let viewerScopes: string[] | undefined;
+  if (merged.viewerScopes !== undefined) {
+    if (
+      !Array.isArray(merged.viewerScopes) ||
+      !merged.viewerScopes.every((scope) => typeof scope === "string")
+    ) {
+      throw new ContextGraphError(
+        "'viewerScopes' must be an array of strings",
+        "VALIDATION_ERROR",
+        400,
+      );
+    }
+    viewerScopes = merged.viewerScopes
+      .map((scope) => scope.trim())
+      .filter((scope) => scope.length > 0);
+  }
+
   return {
     ...(merged.scope !== undefined ? { scope: merged.scope } : {}),
     ...(merged.turn !== undefined ? { turn: merged.turn } : {}),
@@ -318,6 +336,7 @@ export function validateIngestArtifactsOptions(
     ...(normalizedGraphName !== undefined ? { graphName: normalizedGraphName } : {}),
     ...(merged.responseMode !== undefined ? { responseMode: merged.responseMode } : {}),
     ...(allowUntrustedContent !== undefined ? { allowUntrustedContent } : {}),
+    ...(viewerScopes !== undefined ? { viewerScopes } : {}),
   };
 }
 
@@ -1256,6 +1275,8 @@ function ingestToolArtifactsInTx(
 ): IngestArtifactsResult {
   const allowUntrustedContent = opts?.allowUntrustedContent;
   validateAllowUntrustedContent(allowUntrustedContent);
+  const viewerScopes = opts?.viewerScopes;
+  const addNodeOpts = { viewerScopes };
   const existingNodes = store.listAllNodesRaw(graphId);
   const policy = store.getAclPolicy();
   const existingById = new Map<string, GraphNode>();
@@ -1320,7 +1341,7 @@ function ingestToolArtifactsInTx(
   for (const n of existingNodes) {
     existingById.set(n.id, n);
     // Keep hidden nodes in deduplication without borrowing their content or IDs for new artifacts.
-    if (isNodeVisibleToScopes(n, undefined, policy)) registerActiveNode(n);
+    if (isNodeVisibleToScopes(n, viewerScopes, policy)) registerActiveNode(n);
   }
 
   const defaultScope = opts?.scope?.trim() || "global";
@@ -1455,7 +1476,7 @@ function ingestToolArtifactsInTx(
             ok: false,
             callId: effectiveEvent.callId,
           },
-        });
+        }, addNodeOpts);
 
         for (const pid of priorSameKey) markNodeSupersededInCache(pid);
         existingById.set(node.id, node);
@@ -1471,7 +1492,8 @@ function ingestToolArtifactsInTx(
         if (priorSameKey.length > 0) {
           const latestPriorId = priorSameKey[priorSameKey.length - 1]!;
           const latestPriorNode = existingById.get(latestPriorId);
-          if (latestPriorNode) {
+          // Never copy edit history from an ACL-scoped node into a public artifact node.
+          if (latestPriorNode && latestPriorNode.aclScopes.length === 0) {
             if (Array.isArray(latestPriorNode.metadata.editPairs)) {
               priorPairs = normalizeStoredEditPairs(latestPriorNode.metadata.editPairs);
             } else {
@@ -1529,7 +1551,7 @@ function ingestToolArtifactsInTx(
             ok: true,
             callId: effectiveEvent.callId,
           },
-        });
+        }, addNodeOpts);
 
         for (const pid of priorSameKey) markNodeSupersededInCache(pid);
         existingById.set(node.id, node);
@@ -1579,7 +1601,7 @@ function ingestToolArtifactsInTx(
             ok: true,
             callId: effectiveEvent.callId,
           },
-        });
+        }, addNodeOpts);
 
         for (const pid of priorSameKey) markNodeSupersededInCache(pid);
         existingById.set(node.id, node);
@@ -1640,7 +1662,7 @@ function ingestToolArtifactsInTx(
           ok: true,
           callId: effectiveEvent.callId,
         },
-      });
+      }, addNodeOpts);
 
       for (const pid of priorSameKey) markNodeSupersededInCache(pid);
       existingById.set(node.id, node);
@@ -1738,7 +1760,7 @@ function ingestToolArtifactsInTx(
           ok,
           callId: effectiveEvent.callId,
         },
-      });
+      }, addNodeOpts);
 
       for (const pid of priorSameKey) markNodeSupersededInCache(pid);
       existingById.set(node.id, node);
@@ -1775,7 +1797,7 @@ function ingestToolArtifactsInTx(
           ok: effectiveEvent.ok,
           callId: effectiveEvent.callId,
         },
-      });
+      }, addNodeOpts);
 
       for (const pid of priorSameKey) markNodeSupersededInCache(pid);
       existingById.set(node.id, node);
@@ -1785,7 +1807,10 @@ function ingestToolArtifactsInTx(
   }
 
   // Compute live summary from active state
-  const finalActiveNodes = store.listNodes(graphId, { status: "active" });
+  const finalActiveNodes = store.listNodes(graphId, {
+    status: "active",
+    ...(viewerScopes !== undefined ? { viewerScopes } : {}),
+  });
   const activeScopeSet = new Set<string>();
   const unresolvedFailureNodeIds: string[] = [];
   for (const n of finalActiveNodes) {

@@ -689,6 +689,7 @@ export class ContextGraphMcpSession {
         const compiled =
           args.compile === true
             ? compileContext(this.store, {
+                ...(ingestOpts.viewerScopes !== undefined ? { viewerScopes: ingestOpts.viewerScopes } : {}),
                 ...(validatedCompileOpts ?? {}),
                 graphId,
               })

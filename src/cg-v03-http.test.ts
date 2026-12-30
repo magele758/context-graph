@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { GraphStore } from "./graph-store.ts";
 import { createContextGraphServer, type ContextGraphServerInstance } from "./server.ts";
+import type { AddNodeInput, ExpandNodeOptions, ListNodesFilter } from "./types.ts";
 
 type Json = Record<string, unknown>;
 
@@ -454,7 +455,7 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     }
   });
 
-  it("redacts private creation and CAS details and excludes cached tokens from the graph index", async () => {
+  it("isolates hidden heads from REST node CAS/supersession and excludes cached tokens from the graph index", async () => {
     const graphId = "http_v03_private_write_details";
     const graphUrl = `${baseUrl}/v1/graphs/${graphId}`;
     const headId = "private_cas_head";
@@ -462,25 +463,351 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     await createGraph(graphId);
     const created = await addNode(graphId, { ...privateFields, id: headId, content: "Private CAS fixture" });
     assert.deepEqual(created.node, { id: headId });
+    const originalPrivateHead = app.store.getNodeRaw(graphId, headId);
 
     app.store.saveCompiledTokens(graphId, [13, 21]);
     const index = await expectJson(await fetch(`${baseUrl}/v1/graphs`));
     const graph = (index.graphs as Json[]).find(({ id }) => id === graphId);
     assert.deepEqual(graph?.lastCompiledTokenIds, []);
 
-    const conflict = {
-      ...privateFields,
-      content: "Proposed revision",
-      expectedVersion: 2,
-      onConflict: "reject",
-    };
-    await expectError(await writeJson(`${graphUrl}/nodes`, conflict), "CAS_CONFLICT", {
-      status: 409,
-      hiddenText: headId,
+    // Without viewerScopes granting access to personal:private, hidden head neither triggers CAS_CONFLICT nor gets superseded.
+    const hiddenReject = await expectJson(
+      await writeJson(`${graphUrl}/nodes`, {
+        ...privateFields,
+        id: "blind_reject_write",
+        content: "Blind reject attempt",
+        expectedVersion: 2,
+        onConflict: "reject",
+      }),
+      201,
+    );
+    assert.deepEqual(hiddenReject.node, { id: "blind_reject_write" });
+
+    const hiddenOverwrite = await expectJson(
+      await writeJson(`${graphUrl}/nodes`, {
+        ...privateFields,
+        id: "blind_overwrite",
+        content: "Blind overwrite attempt",
+      }),
+      201,
+    );
+    assert.deepEqual(hiddenOverwrite.node, { id: "blind_overwrite" });
+    assert.deepEqual(app.store.getNodeRaw(graphId, headId), originalPrivateHead);
+    assert.equal(
+      app.store.listAllEdgesRaw(graphId).some((edge) => edge.sourceId === headId || edge.targetId === headId),
+      false,
+    );
+
+    // Non-private ACL head hidden from a narrower query view (?viewerScopes=team:core) also cannot conflict or be superseded.
+    await addNode(graphId, {
+      id: "secret_cas_head",
+      kind: "fact",
+      resourceKey: "shared:team_doc",
+      aclScopes: ["team:secret"],
+      content: "Secret team doc v1",
     });
-    const granted = await writeJson(`${graphUrl}/nodes?viewerScopes=personal:private`, conflict);
-    assert.equal(granted.status, 409);
-    assert.equal(((await readJson(granted)).error as Json).actualHeadNodeId, headId);
+    const originalSecretHead = app.store.getNodeRaw(graphId, "secret_cas_head");
+    const coreCas = await expectJson(
+      await writeJson(`${graphUrl}/nodes?viewerScopes=team:core`, {
+        id: "core_doc_write",
+        kind: "fact",
+        resourceKey: "shared:team_doc",
+        aclScopes: ["team:core"],
+        content: "Core team doc v1",
+        expectedVersion: 99,
+        onConflict: "reject",
+      }),
+      201,
+    );
+    assert.equal((coreCas.node as Json).id, "core_doc_write");
+    const coreSupersede = await expectJson(
+      await writeJson(`${graphUrl}/nodes?viewerScopes=team:core`, {
+        id: "core_doc_write_v2",
+        kind: "fact",
+        resourceKey: "shared:team_doc",
+        aclScopes: ["team:core"],
+        content: "Core team doc v2",
+      }),
+      201,
+    );
+    assert.equal((coreSupersede.node as Json).id, "core_doc_write_v2");
+    assert.deepEqual(app.store.getNodeRaw(graphId, "secret_cas_head"), originalSecretHead);
+    assert.equal(app.store.getNodeRaw(graphId, "core_doc_write").supersededBy, "core_doc_write_v2");
+    assert.equal(
+      app.store
+        .listAllEdgesRaw(graphId)
+        .some((edge) => edge.sourceId === "secret_cas_head" || edge.targetId === "secret_cas_head"),
+      false,
+    );
+
+    // Authorized viewerScopes sees the active head: CAS mismatch returns 409 with actualHeadNodeId,
+    // and matching/unconditional writes supersede the visible heads.
+    const grantedConflict = await writeJson(`${graphUrl}/nodes?viewerScopes=personal:private`, {
+      ...privateFields,
+      content: "Authorized conflict check",
+      expectedVersion: 99,
+      onConflict: "reject",
+    });
+    assert.equal(grantedConflict.status, 409);
+    const grantedError = (await readJson(grantedConflict)).error as Json;
+    assert.equal(grantedError.code, "CAS_CONFLICT");
+    assert.equal(grantedError.actualHeadNodeId, "blind_overwrite");
+
+    const grantedSupersede = await expectJson(
+      await writeJson(`${graphUrl}/nodes?viewerScopes=personal:private`, {
+        ...privateFields,
+        id: "authorized_revision",
+        content: "Authorized private revision",
+      }),
+      201,
+    );
+    assert.equal((grantedSupersede.node as Json).id, "authorized_revision");
+    assert.equal(app.store.getNodeRaw(graphId, headId).status, "superseded");
+    assert.equal(app.store.getNodeRaw(graphId, headId).supersededBy, "authorized_revision");
+  });
+
+  it("preserves source ACL on REST turn-ingestion corrections so protected data never leaks to default or strict reads", async () => {
+    const graphId = "http_v03_ingest_correction_acl";
+    const graphUrl = `${baseUrl}/v1/graphs/${graphId}`;
+    await createGraph(graphId);
+    const privateId = "private_directive_node";
+    const secretMarker = "PRIVATE_CORRECTION_SECRET_PLAN";
+    const privateResourceKey = "constraint:atlas:private_owner";
+    const publicId = "public_directive_node";
+
+    await addNode(graphId, {
+      id: privateId,
+      kind: "constraint",
+      role: "user",
+      tier: "pinned_prefix",
+      resourceKey: privateResourceKey,
+      content: `目标：${secretMarker}；约束：负责人为 Iris。`,
+      aclScopes: ["personal:private"],
+    });
+    await addNode(graphId, {
+      id: publicId,
+      kind: "constraint",
+      role: "user",
+      tier: "pinned_prefix",
+      resourceKey: "constraint:atlas:public_owner",
+      content: "目标：公开计划；约束：负责人为 Iris。",
+      aclScopes: [],
+    });
+
+    // Authorized turn-ingestion correction matches both the public and private targets,
+    // generating separate replacement nodes so the private correction preserves personal:private ACL.
+    const correctionText = "把“负责人为 Iris”改为“负责人为 Noura”。";
+    const ingestRes = await expectJson(
+      await writeJson(`${graphUrl}/ingest?viewerScopes=personal:private`, {
+        userMessage: correctionText,
+      }),
+      201,
+    );
+    const addedNodes = ingestRes.addedNodes as Json[];
+    const privateReplacement = addedNodes.find((n) => String(n.content).includes(secretMarker));
+    const publicReplacement = addedNodes.find((n) => String(n.content).includes("公开计划"));
+    assert.ok(privateReplacement, "expected private replacement node");
+    assert.ok(publicReplacement, "expected public replacement node");
+    assert.deepEqual(privateReplacement.aclScopes, ["personal:private"]);
+    assert.equal(privateReplacement.resourceKey, privateResourceKey);
+    assert.deepEqual((privateReplacement.metadata as Json).supersededTargetIds, [privateId]);
+    assert.deepEqual(publicReplacement.aclScopes, []);
+    assert.deepEqual((publicReplacement.metadata as Json).supersededTargetIds, [publicId]);
+    assert.equal(app.store.getNodeRaw(graphId, privateId).supersededBy, privateReplacement.id);
+    assert.equal(app.store.getNodeRaw(graphId, publicId).supersededBy, publicReplacement.id);
+
+    // Default read must not expose the copied protected text, resourceKey, or private target ID.
+    const defaultNodes = await expectJson(await fetch(`${graphUrl}/nodes`));
+    const defaultSerialized = JSON.stringify(defaultNodes);
+    assert.equal(defaultSerialized.includes(secretMarker), false);
+    assert.equal(defaultSerialized.includes(privateResourceKey), false);
+    assert.equal(defaultSerialized.includes(privateId), false);
+    assert.equal(defaultSerialized.includes(String(privateReplacement.id)), false);
+    assert.ok(defaultSerialized.includes("公开计划"));
+
+    const defaultCompile = await expectJson(
+      await writeJson(`${graphUrl}/compile`, { recordCacheState: false }),
+    );
+    assert.equal(JSON.stringify(defaultCompile).includes(secretMarker), false);
+    assert.equal(JSON.stringify(defaultCompile).includes(privateId), false);
+
+    // Non-decomposed facts path must not copy protected text into a public fact even with viewerScopes.
+    const factIngest = await expectJson(
+      await writeJson(`${graphUrl}/ingest?viewerScopes=personal:private`, {
+        facts: [{ content: "把“负责人为 Noura”改为“负责人为 Maya”。" }],
+      }),
+      201,
+    );
+    const addedFact = (factIngest.addedNodes as Json[])[0]!;
+    assert.deepEqual(addedFact.aclScopes, []);
+    assert.equal(JSON.stringify(addedFact).includes(secretMarker), false);
+    assert.equal(JSON.stringify(addedFact).includes(String(privateReplacement.id)), false);
+
+    // Strict coding-agent mode wrapping the same store must keep the generated private correction hidden even for '*'.
+    const strictApp = createContextGraphServer({
+      store: app.store,
+      port: 0,
+      authToken: "",
+      strictCodingAgentMode: true,
+    });
+    const strictBound = await strictApp.start(0, "127.0.0.1");
+    try {
+      const strictNodes = await expectJson(
+        await fetch(`${strictBound.url}/v1/graphs/${graphId}/nodes?viewerScopes=*`),
+      );
+      const strictSerialized = JSON.stringify(strictNodes);
+      assert.equal(strictSerialized.includes(secretMarker), false);
+      assert.equal(strictSerialized.includes(privateResourceKey), false);
+      assert.equal(strictSerialized.includes(privateId), false);
+      assert.equal(strictSerialized.includes(String(privateReplacement.id)), false);
+    } finally {
+      await strictApp.close();
+    }
+  });
+
+  it("enforces query viewerScopes on POST /ingest-artifacts writes and full responses", async () => {
+    const graphId = "http_v03_ingest_artifacts_acl";
+    const graphUrl = `${baseUrl}/v1/graphs/${graphId}`;
+    await createGraph(graphId);
+
+    // Seed hidden (team:secret + personal:private) and visible (team:core) file/edit/failure nodes.
+    await addNode(graphId, {
+      id: "secret_file",
+      kind: "artifact",
+      resourceKey: "file:src/shared.ts",
+      aclScopes: ["team:secret"],
+      content: "export const SECRET_BASE = 1;",
+      metadata: { artifactFamily: "file", fileOpKind: "full_read", fileScopeKey: "src/shared.ts", path: "src/shared.ts" },
+    });
+    await addNode(graphId, {
+      id: "secret_edit",
+      kind: "artifact",
+      resourceKey: "file:src/shared.ts#edit",
+      aclScopes: ["team:secret"],
+      content: "- old\n+ SECRET_EDIT_PAYLOAD",
+      metadata: {
+        artifactFamily: "file",
+        fileOpKind: "partial_edit",
+        fileScopeKey: "src/shared.ts",
+        editedScope: true,
+        editPairs: [{ oldText: "old", newText: "SECRET_EDIT_PAYLOAD" }],
+        path: "src/shared.ts",
+      },
+    });
+    await addNode(graphId, {
+      id: "secret_only_file",
+      kind: "artifact",
+      resourceKey: "file:src/secret-only.ts",
+      aclScopes: ["team:secret"],
+      content: "export const ONLY_SECRET = true;",
+      metadata: { artifactFamily: "file", fileOpKind: "full_read", fileScopeKey: "src/secret-only.ts", path: "src/secret-only.ts" },
+    });
+    await addNode(graphId, {
+      id: "secret_failure",
+      kind: "observation",
+      resourceKey: "cmd:secret-check",
+      aclScopes: ["team:secret"],
+      content: "secret-check failed",
+      metadata: { artifactFamily: "command", unresolvedFailure: true, command: "secret-check" },
+    });
+    await addNode(graphId, {
+      id: "private_failure",
+      kind: "observation",
+      resourceKey: "cmd:private-check",
+      aclScopes: ["personal:private"],
+      content: "private-check failed",
+      metadata: { artifactFamily: "command", unresolvedFailure: true, command: "private-check" },
+    });
+    await addNode(graphId, {
+      id: "core_file",
+      kind: "artifact",
+      resourceKey: "file:src/core.ts",
+      aclScopes: ["team:core"],
+      content: "export const CORE_V1 = 1;",
+      metadata: { artifactFamily: "file", fileOpKind: "full_read", fileScopeKey: "src/core.ts", path: "src/core.ts" },
+    });
+    await addNode(graphId, {
+      id: "core_failure",
+      kind: "observation",
+      resourceKey: "cmd:core-check",
+      aclScopes: ["team:core"],
+      content: "core-check failed",
+      metadata: { artifactFamily: "command", unresolvedFailure: true, command: "core-check" },
+    });
+
+    const originalSecretFile = app.store.getNodeRaw(graphId, "secret_file");
+    const originalSecretEdit = app.store.getNodeRaw(graphId, "secret_edit");
+    const originalSecretFailure = app.store.getNodeRaw(graphId, "secret_failure");
+
+    const ingestRes = await expectJson(
+      await writeJson(`${graphUrl}/ingest-artifacts?viewerScopes=team:core`, {
+        events: [
+          {
+            callId: "core-edit-shared",
+            tool: "edit_file",
+            args: { path: "src/shared.ts", old_text: "x", new_text: "CORE_EDIT" },
+            ok: true,
+            output: "Updated src/shared.ts",
+          },
+          {
+            callId: "core-read-shared",
+            tool: "read_file",
+            args: { path: "src/shared.ts" },
+            ok: true,
+            output: "export const CORE_SHARED = 2;",
+          },
+          {
+            callId: "core-read-core",
+            tool: "read_file",
+            args: { path: "src/core.ts" },
+            ok: true,
+            output: "export const CORE_V2 = 2;",
+          },
+        ],
+        compile: true,
+        compileOptions: { recordCacheState: false },
+      }),
+    );
+
+    const ingested = ingestRes.ingested as Json;
+    const fullSerialized = JSON.stringify(ingestRes);
+    // Hidden nodes outside team:core must never be superseded, copied, linked, or returned.
+    assert.deepEqual(app.store.getNodeRaw(graphId, "secret_file"), originalSecretFile);
+    assert.deepEqual(app.store.getNodeRaw(graphId, "secret_edit"), originalSecretEdit);
+    assert.deepEqual(app.store.getNodeRaw(graphId, "secret_failure"), originalSecretFailure);
+    assert.equal(fullSerialized.includes("SECRET_EDIT_PAYLOAD"), false);
+    assert.equal(fullSerialized.includes("secret_file"), false);
+    assert.equal(fullSerialized.includes("secret_edit"), false);
+    assert.equal(fullSerialized.includes("secret_failure"), false);
+    assert.equal(fullSerialized.includes("private_failure"), false);
+    assert.equal((ingested.activeFileScopes as string[]).includes("src/secret-only.ts"), false);
+    assert.deepEqual(ingested.unresolvedFailureNodeIds, ["core_failure"]);
+
+    // Visible team:core node on src/core.ts IS superseded and reported in team:core's view.
+    assert.equal(app.store.getNodeRaw(graphId, "core_file").status, "superseded");
+    assert.ok((ingested.supersededNodeIds as string[]).includes("core_file"));
+    assert.ok((ingested.activeFileScopes as string[]).includes("src/core.ts"));
+    assert.ok((ingested.activeFileScopes as string[]).includes("src/shared.ts"));
+
+    // Even when viewerScopes grants access to team:secret, a public partial_edit artifact must not copy protected editPairs.
+    const secretViewRes = await expectJson(
+      await writeJson(`${graphUrl}/ingest-artifacts?viewerScopes=team:secret`, {
+        events: [
+          {
+            callId: "secret-view-edit-shared",
+            tool: "edit_file",
+            args: { path: "src/shared.ts", old_text: "p", new_text: "PUBLIC_PARTIAL_EDIT" },
+            ok: true,
+            output: "Updated src/shared.ts",
+          },
+        ],
+      }),
+    );
+    const addedPublicEdit = ((secretViewRes.ingested as Json).addedNodes as Json[])[0]!;
+    assert.deepEqual(addedPublicEdit.aclScopes, []);
+    assert.equal(JSON.stringify(addedPublicEdit).includes("SECRET_EDIT_PAYLOAD"), false);
+    const publicOnlyNodes = await expectJson(await fetch(`${graphUrl}/nodes?viewerScopes=`));
+    assert.equal(JSON.stringify(publicOnlyNodes).includes("SECRET_EDIT_PAYLOAD"), false);
   });
 
   it("enforces ACL visibility before committing ingest links and retractions", async () => {
@@ -545,8 +872,47 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     assert.equal(app.store.getNodeRaw(graphId, privateId).status, "retracted");
   });
 
-  it("enforces server ACL options when wrapping a caller-supplied GraphStore", async () => {
-    const externalStore = new GraphStore(":memory:", {
+  it("enforces server ACL options when wrapping a caller-supplied GraphStore (including subclasses with private fields)", async () => {
+    class PrivateFieldGraphStore extends GraphStore {
+      #listCalls = 0;
+      #addCalls = 0;
+      #policyCalls = 0;
+      #label = "initial";
+
+      #bumpList(): void {
+        this.#listCalls++;
+      }
+
+      get metrics(): { listCalls: number; addCalls: number; policyCalls: number; label: string } {
+        return {
+          listCalls: this.#listCalls,
+          addCalls: this.#addCalls,
+          policyCalls: this.#policyCalls,
+          label: this.#label,
+        };
+      }
+
+      set label(next: string) {
+        this.#label = next;
+      }
+
+      override getAclPolicy() {
+        this.#policyCalls++;
+        return super.getAclPolicy();
+      }
+
+      override listNodes(graphId: string, filter?: ListNodesFilter) {
+        this.#bumpList();
+        return super.listNodes(graphId, filter);
+      }
+
+      override addNode(graphId: string, input: AddNodeInput, opts?: ExpandNodeOptions) {
+        this.#addCalls++;
+        return super.addNode(graphId, input, opts);
+      }
+    }
+
+    const externalStore = new PrivateFieldGraphStore(":memory:", {
       aclPolicy: { strictCodingAgentMode: false, privateScopes: ["personal:private"], denyScopes: [] },
     });
     const graphId = "http_v03_supplied_store_acl";
@@ -565,8 +931,30 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     });
     const bound = await suppliedApp.start(0, "127.0.0.1");
     try {
+      // Direct access through server.store (methods, getter, setter, instanceof) preserves subclass receiver for #private fields.
+      assert.ok(suppliedApp.store instanceof PrivateFieldGraphStore);
+      assert.deepEqual(
+        suppliedApp.store.listNodes(graphId, { viewerScopes: ["*"] }).map((n) => n.id).sort(),
+        ["code", "pub"],
+      );
+      (suppliedApp.store as PrivateFieldGraphStore).label = "updated-via-proxy";
+      assert.equal((suppliedApp.store as PrivateFieldGraphStore).metrics.label, "updated-via-proxy");
+      assert.ok((suppliedApp.store as PrivateFieldGraphStore).metrics.listCalls >= 1);
+      assert.ok((suppliedApp.store as PrivateFieldGraphStore).metrics.policyCalls >= 1);
+
       const restNodes = await expectJson(await fetch(`${bound.url}/v1/graphs/${graphId}/nodes?viewerScopes=*`));
       assert.deepEqual(nodeIds(restNodes.nodes), ["code", "pub"]);
+      const restAdded = await expectJson(
+        await writeJson(`${bound.url}/v1/graphs/${graphId}/nodes`, {
+          id: "pub_added",
+          kind: "fact",
+          content: "SUPPLIED_PUB_ADDED",
+        }),
+        201,
+      );
+      assert.equal((restAdded.node as Json).id, "pub_added");
+      assert.ok(externalStore.metrics.addCalls >= 5);
+
       await expectError(
         await fetch(`${bound.url}/v1/graphs/${graphId}/nodes/priv?viewerScopes=personal:private`),
         "NOT_FOUND",
@@ -608,7 +996,7 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
       // Caller's original GraphStore remains unmutated.
       assert.deepEqual(
         externalStore.listNodes(graphId, { viewerScopes: ["*"] }).map((n) => n.id).sort(),
-        ["code", "ops", "priv", "pub"],
+        ["code", "ops", "priv", "pub", "pub_added"],
       );
     } finally {
       await suppliedApp.close();
