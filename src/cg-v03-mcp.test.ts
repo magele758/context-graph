@@ -668,7 +668,7 @@ describe("v0.3 MCP security guard", () => {
       { name: "cg_add_node", args: { kind: "fact", content: "Safe node" }, fields: ["id", "scope", "authorId"] },
       { name: "cg_ingest_turn", args: { facts: [{ content: "Safe fact" }] }, fields: ["scope", "authorId"] },
       { name: "cg_link_nodes", args: { sourceId: "source", targetId: "target", kind: "depends_on" },
-        fields: ["id", "metadata"] },
+        fields: ["id", "sourceId", "targetId", "metadata"] },
     ] as const;
 
     for (const { name, args, fields } of writes) {
@@ -689,6 +689,17 @@ describe("v0.3 MCP security guard", () => {
         }
       }
     }
+  });
+
+  itWithGraph("guards inline link IDs before ACL checks in cg_add_node", () => {
+    add({ id: "pub", content: "Public fixture" });
+    const before = store.getRawGraphSnapshot("g");
+    const input = { kind: "fact", content: "Safe fixture" };
+    assertSecretRejected("cg_add_node", {
+      ...input, id: SECRET, aclScopes: ["personal:private"], dependsOn: ["pub"],
+    });
+    assertSecretRejected("cg_add_node", { ...input, dependsOn: ["missing", SECRET] });
+    assert.deepEqual(store.getRawGraphSnapshot("g"), before);
   });
 
   itWithGraph("gates prompt injection behind allowUntrustedContent on every write tool", () => {

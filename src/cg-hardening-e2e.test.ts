@@ -21,7 +21,9 @@ import {
   type BenchmarkReport,
   type CompileResult,
   type GraphNode,
+  type PruneTrajectoryResult,
   type StrategyBenchmarkMetrics,
+  type ToolTrajectoryEvent,
 } from "./types.ts";
 
 type Json = Record<string, unknown>;
@@ -2268,6 +2270,134 @@ describe("cg-hardening-e2e: 3. Write security guard across Store, HTTP, and MCP"
       );
 
       assertNoSecretLeak(store.listAllNodesRaw("guard_store"), "guard_store raw db");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("uses one tool-event args snapshot for classification, writes, and supersession", () => {
+    const store = new GraphStore(":memory:");
+    try {
+      const { id } = store.createGraph({ name: "Artifact args snapshot" });
+      let argsReads = 0;
+      let contentReads = 0;
+      const path = "src/snapshot.ts";
+      const result = ingestToolArtifacts(store, id, [
+        {
+          callId: "write-snapshot",
+          tool: "write_file",
+          ok: true,
+          output: "file written",
+          get args() {
+            assert.equal(++argsReads, 1);
+            return {
+              path,
+              get content() {
+                return ++contentReads === 1 ? "const snapshot = true;" : FAKE_OPENAI_SECRET;
+              },
+            };
+          },
+        },
+        { callId: "read-snapshot", tool: "read_file", ok: true, output: "const snapshot = false;", args: { path } },
+      ], { machineId: "test-machine" });
+
+      assert.equal(argsReads, 1);
+      assert.equal(contentReads, 1);
+      assert.equal(result.addedNodes.length, 2);
+      const written = result.addedNodes[0]!;
+      assert.equal(written.resourceKey, `file:test-machine:${path}`);
+      assert.match(written.content, /const snapshot = true;/);
+      assert.deepEqual(result.supersededNodeIds, [written.id]);
+      assertNoSecretLeak(store.listAllNodesRaw(id), "artifact args snapshot persisted nodes");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("rejects unsafe and unserializable tool-event args with zero echo and rolls back the batch", () => {
+    const store = new GraphStore(":memory:");
+    try {
+      const { id } = store.createGraph({ name: "Rejected artifact snapshots" });
+      const clean: ToolTrajectoryEvent = {
+        callId: "clean-read",
+        tool: "read_file",
+        ok: true,
+        output: "clean source",
+        args: { path: "src/clean.ts" },
+      };
+      const keys: string[] = [];
+      const secretArgs = {
+        toJSON(key: string) {
+          keys.push(key);
+          return { path: "src/secret.ts", detail: key === "" ? FAKE_OPENAI_SECRET : "clean" };
+        },
+      };
+      const throwingArgs = {
+        get path() { throw new Error(FAKE_OPENAI_SECRET); },
+      };
+      const circularArgs: Json = {};
+      circularArgs.self = circularArgs;
+      const cases: Array<[ToolTrajectoryEvent["args"], string]> = [
+        [secretArgs, "SECRET_DETECTED"],
+        [{ toJSON: () => FAKE_OPENAI_SECRET }, "SECRET_DETECTED"],
+        [throwingArgs, "VALIDATION_ERROR"],
+        [circularArgs, "VALIDATION_ERROR"],
+        [{ value: 1n }, "VALIDATION_ERROR"],
+      ];
+      for (const [args, code] of cases) {
+        const invalid: ToolTrajectoryEvent = { ...clean, callId: "invalid-read", args };
+        assert.throws(
+          () => ingestToolArtifacts(store, id, [clean, invalid], { allowUntrustedContent: true }),
+          (err: unknown) => {
+            assert.ok(err instanceof ContextGraphError);
+            assert.equal(err.statusCode, 400);
+            assert.equal(err.code, code);
+            assertNoSecretLeak(`${err.message} ${err.stack ?? ""} ${JSON.stringify(err)}`, code);
+            return true;
+          },
+        );
+        assert.equal(store.listAllNodesRaw(id).length, 0);
+      }
+      assert.deepEqual(keys, [""]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("uses normalized tool-event args in in-process MCP pruning responses", () => {
+    const store = new GraphStore(":memory:");
+    try {
+      const { id } = store.createGraph({ name: "MCP artifact snapshots" });
+      const session = new ContextGraphMcpSession(store);
+      const keys: string[] = [];
+      const path = "src/pruned.ts";
+      const response = mcpCallRaw(session, "cg_ingest_artifacts", {
+        graphId: id,
+        prune: true,
+        events: [
+          {
+            callId: "write-pruned",
+            tool: "write_file",
+            ok: true,
+            output: "written",
+            args: {
+              toJSON(key: string) {
+                keys.push(key);
+                return { path, content: key === "" ? "const oldVersion = true;\n".repeat(40) : FAKE_OPENAI_SECRET };
+              },
+            },
+          },
+          { callId: "read-pruned", tool: "read_file", ok: true, output: "latest", args: { path } },
+        ],
+      });
+
+      assert.equal(response.isError, false);
+      assert.deepEqual(keys, [""]);
+      const pruned = response.parsed.pruned as PruneTrajectoryResult;
+      assert.deepEqual(pruned.prunedCallIds, ["write-pruned"]);
+      assert.equal(pruned.events[0]?.args?.path, path);
+      assert.match(String(pruned.events[0]?.args?.content), /superseded: newer full_read/);
+      assertNoSecretLeak(response.raw, "in-process MCP artifact pruning response");
     } finally {
       store.close();
     }
