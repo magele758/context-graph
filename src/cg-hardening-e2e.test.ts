@@ -143,6 +143,15 @@ function assertZeroPrivateLeak(payload: unknown, context: string): void {
   assertNonePresent(payload, PRIVATE_LEAK_MARKERS, context);
 }
 
+// Merge copies the public forged-origin node, whose own resourceKey collides with
+// the hidden target. Resource keys are graph-wide identifiers, not secrets; still
+// forbid every other private marker, plus hidden-origin content/label echoes.
+function assertZeroPrivateMergePayloadLeak(payload: unknown, context: string): void {
+  const redacted = asText(payload).replaceAll(PRIVATE_RESOURCE_KEY, "");
+  assertZeroPrivateLeak(redacted, context);
+  assertNonePresent(redacted, ["TARGET_EXISTING_PRIV_CONTENT", "TARGET_EXISTING_PRIV_LABEL"], context);
+}
+
 function assertNoSecretLeak(payload: unknown, context: string): void {
   assertNonePresent(payload, SECRET_LEAK_NEEDLES, context);
 }
@@ -636,6 +645,22 @@ function seedMergeSourceGraph(store: GraphStore, sourceId: string): void {
     summary: PRIVATE_AUX_LABEL,
     aclScopes: ["personal:private"],
   });
+  // Public node: survives unauthorized source ACL filtering and exercises
+  // mergeGraph hidden-origin + hidden-resourceKey isolation.
+  store.addNode(sourceId, {
+    id: "src_pub_forged_origin",
+    kind: "decision",
+    tier: "working_subgraph",
+    scope: "shared-work",
+    resourceKey: PRIVATE_RESOURCE_KEY,
+    aclScopes: [],
+    content: "Public proposal targeting a hidden origin",
+    metadata: {
+      originNodeId: PRIVATE_NODE_ID,
+      originVersion: 1,
+      originContent: "TARGET_EXISTING_PRIV_CONTENT",
+    },
+  });
   store.addEdge(sourceId, {
     id: "src_edge_priv_pub",
     sourceId: PRIVATE_NODE_ID,
@@ -1083,10 +1108,12 @@ async function assertFullAclAudit(
   for (const tid of Object.values(mergeIds)) {
     h.store.createGraph({ id: tid, name: tid });
   }
-  // Pre-seed a hidden personal:private node with identical ID/resourceKey in the Store target
-  // to verify hidden-origin merge isolation on unauthorized viewers.
+  // Pre-seed a hidden personal:private node with identical ID/resourceKey on every
+  // merge target so unauthorized Store/HTTP/MCP merges all hit hidden-origin isolation.
   if (!expectVisible) {
-    seedHiddenTargetNode(h.store, mergeIds.store);
+    for (const tid of Object.values(mergeIds)) {
+      seedHiddenTargetNode(h.store, tid);
+    }
   }
 
   const storeMerge = h.store.mergeGraph(mergeIds.store, {
@@ -1121,16 +1148,42 @@ async function assertFullAclAudit(
     const rawTargetNodes = h.store.listAllNodesRaw(targetId);
     const rawTargetEdges = h.store.listAllEdgesRaw(targetId);
     assert.ok(rawTargetNodes.some((n) => n.id === "src_pub"), `${ctx} ${layer} merge copied public node`);
+    assert.ok(
+      rawTargetNodes.some((n) => n.id === "src_pub_forged_origin"),
+      `${ctx} ${layer} merge copied public forged-origin node`,
+    );
     if (!expectVisible) {
-      assertZeroPrivateLeak(payload, `${ctx} ${layer} merge response`);
-      if (layer !== "store") {
-        assertZeroPrivateLeak(rawTargetNodes, `${ctx} ${layer} merge target raw nodes`);
-      } else {
-        // Hidden target node must remain completely untouched (not superseded, merged, or linked).
-        const untouched = rawTargetNodes.find((n) => n.id === PRIVATE_NODE_ID);
-        assert.equal(untouched?.content, "TARGET_EXISTING_PRIV_CONTENT", `${ctx} hidden target untouched`);
-        assert.equal(untouched?.status, "active", `${ctx} hidden target remains active`);
-      }
+      assertZeroPrivateMergePayloadLeak(payload, `${ctx} ${layer} merge response`);
+      // Hidden target node must remain completely untouched (not superseded, merged, or linked).
+      const untouched = rawTargetNodes.find((n) => n.id === PRIVATE_NODE_ID);
+      assert.equal(untouched?.content, "TARGET_EXISTING_PRIV_CONTENT", `${ctx} ${layer} hidden target untouched`);
+      assert.equal(untouched?.summary, "TARGET_EXISTING_PRIV_LABEL", `${ctx} ${layer} hidden target summary untouched`);
+      assert.equal(untouched?.status, "active", `${ctx} ${layer} hidden target remains active`);
+      assert.equal(
+        rawTargetNodes.some((n) => n.id === PRIVATE_AUX_NODE_ID),
+        false,
+        `${ctx} ${layer} unauthorized merge must not copy private aux node`,
+      );
+      const forged = rawTargetNodes.find((n) => n.id === "src_pub_forged_origin");
+      assert.equal(
+        forged?.metadata.originNodeId === PRIVATE_NODE_ID,
+        false,
+        `${ctx} ${layer} forged origin metadata must not keep hidden origin id`,
+      );
+      assert.equal(
+        forged?.metadata.originContent,
+        undefined,
+        `${ctx} ${layer} forged origin metadata must drop hidden origin content`,
+      );
+      assert.equal(
+        rawTargetEdges.some(
+          (e) =>
+            (e.sourceId === "src_pub_forged_origin" && e.targetId === PRIVATE_NODE_ID) ||
+            (e.sourceId === PRIVATE_NODE_ID && e.targetId === "src_pub_forged_origin"),
+        ),
+        false,
+        `${ctx} ${layer} hidden origin must not be linked from forged public node`,
+      );
       assertZeroPrivateLeak(rawTargetEdges, `${ctx} ${layer} merge target raw edges`);
     } else {
       assert.ok(rawTargetNodes.some((n) => n.id === PRIVATE_NODE_ID), `${ctx} ${layer} merge copied private node`);
