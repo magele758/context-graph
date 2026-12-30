@@ -116,7 +116,7 @@ Several agents (or people) can read and write one graph. ACL, CAS, authority, bi
 | Feature | Behaviour |
 | :--- | :--- |
 | **Node ACL** (`aclScopes`) | Compile drops hidden nodes *before* PPR, so they do not influence ranking, closure or output. Empty `aclScopes` is public. Standard domain scopes are `coding:<repo>`, `ops:fleet` and `personal:private`; prefix wildcards such as `coding:*` match a whole domain. `"*"` sees every non-denied node. |
-| **`personal:private` redline** | Nodes tagged `personal:private` (or a scope listed in `CG_PRIVATE_SCOPES`) stay hidden whenever `viewerScopes` is omitted or lacks the exact private scope / `"*"`. Prefix wildcards such as `personal:*` do not unlock them. `CG_STRICT_CODING_AGENT_MODE=1` (also `true` / `yes` / `on`) and `CG_DENY_SCOPES` hide those nodes even from `"*"` and `"personal:private"`. |
+| **`personal:private` redline** | Nodes matching the configured private scopes (default: `personal:private`) stay hidden whenever `viewerScopes` is omitted or lacks the exact private scope / `"*"`. Prefix wildcards such as `personal:*` do not unlock them. Setting a nonempty `CG_PRIVATE_SCOPES` **replaces** the default list rather than extending it—include `personal:private` explicitly alongside custom private scopes (for example `personal:private,hr:payroll`) so existing `personal:private` nodes stay protected, including under strict mode. `CG_STRICT_CODING_AGENT_MODE=1` (also `true` / `yes` / `on`) and `CG_DENY_SCOPES` hide those configured private / denied scopes even from `"*"` and exact viewer scopes. |
 | **Optimistic CAS** (`expectedParentNodeId` / `expectedVersion`) | Checked against the active head of `resourceKey`. On mismatch, `onConflict: "fork_conflict"` (default) keeps both heads and links `conflicts_with`; `"reject"` fails with `CAS_CONFLICT` (HTTP `409`). Resolve with `resolveConflict`. |
 | **Authority guard** (`authority`) | `human_pinned` > `kb_verified` > `agent_proposal`. A lower-authority write never supersedes a higher one; it is linked with `conflicts_with`. |
 | **Bi-temporal** (`validFrom` / `validTo`) | Compile and timeline accept `asOfValidTime` (when it was true) and `asOfRecordedTime` (when the graph knew it). Windows are half-open. Accepted timestamps are canonicalised to UTC ISO. |
@@ -182,14 +182,14 @@ console.log(store.toMermaid(graph.id));
 
 ## HTTP REST Microservice API
 
-Default address: `http://127.0.0.1:52341` (override via `PORT`, `HOST`, `DATA_PATH`). Graph-scoped routes accept `?viewerScopes=a,b` (comma-separated or repeated). Omitting it still hides `personal:private` / `CG_PRIVATE_SCOPES` nodes.
+Default address: `http://127.0.0.1:52341` (override via `PORT`, `HOST`, `DATA_PATH`). Graph-scoped routes accept `?viewerScopes=a,b` (comma-separated or repeated). Omitting it still hides the configured private scopes (default: `personal:private`).
 
 | Variable | Meaning |
 | :--- | :--- |
 | `HOST` / `PORT` / `DATA_PATH` | Listen host, port and SQLite path |
 | `CG_AUTH_TOKEN` | Bearer token for `/v1/*`, `/mcp`, and full `/health` stats (required, ≥16 chars, when `HOST` is not loopback) |
-| `CG_STRICT_CODING_AGENT_MODE` | `1` / `true` / `yes` / `on`: deny private scopes even with explicit `"personal:private"` or `"*"` |
-| `CG_PRIVATE_SCOPES` | Comma-separated private scope patterns (default: `personal:private`) |
+| `CG_STRICT_CODING_AGENT_MODE` | `1` / `true` / `yes` / `on`: deny the configured private scopes even with explicit private scopes or `"*"` |
+| `CG_PRIVATE_SCOPES` | Comma-separated private scope patterns (default: `personal:private`). A nonempty value **replaces** the default list; include `personal:private` explicitly when adding custom private scopes so existing `personal:private` nodes remain protected (including under strict mode) |
 | `CG_DENY_SCOPES` | Comma-separated scope patterns denied regardless of viewer access |
 
 | Method & Path | Description |
@@ -204,7 +204,7 @@ Default address: `http://127.0.0.1:52341` (override via `PORT`, `HOST`, `DATA_PA
 | `GET /v1/graphs/:id/edges` | List edges (`?viewerScopes=a,b` keeps only edges whose two endpoints are visible) |
 | `POST /v1/graphs/:id/ingest` | Atomic turn ingestion (`system`, `goal`, `constraints`, `decisions`, `artifacts`, `toolCalls`, `retractScopes`, `allowUntrustedContent`) |
 | `POST /v1/graphs/:id/ingest-artifacts` | Ingest structured tool-trajectory events. Write guard applies; `allowUntrustedContent` may be set on the body or in `options`. |
-| `POST /v1/graphs/:id/compile` | Run Two-Zone Graph Splicer & return `messages`, `promptText`, `kvCache`, `diagnostics` (`viewerScopes` in the JSON body) |
+| `POST /v1/graphs/:id/compile` | Run Two-Zone Graph Splicer & return `messages`, `promptText`, `kvCache`, `diagnostics` (`viewerScopes` in query or JSON body) |
 | `GET /v1/graphs/:id/mermaid` | Export Mermaid DAG (`?viewerScopes=a,b`; `?format=text` for `text/plain` or JSON) |
 | `GET /v1/graphs/:id/nodes` | List nodes (`?viewerScopes=a,b` hides restricted nodes; private scopes stay hidden when omitted) |
 | `GET /v1/graphs/:id/nodes/:nodeId` | Read original node content (`?viewerScopes=a,b` returns `404` for hidden nodes) |
@@ -244,7 +244,7 @@ Exposed MCP Tools:
 - `cg_compile_context` (v0.3: `viewerScopes`, `asOfValidTime`, `asOfRecordedTime`)
 - `cg_export_mermaid` (`viewerScopes`; hidden nodes and their edges are omitted)
 - `cg_expand_node` (v0.3: `viewerScopes`)
-- `cg_resolve_conflict`
+- `cg_resolve_conflict` (`viewerScopes`)
 - `cg_fork_graph` (`viewerScopes`)
 - `cg_merge_graph` (`viewerScopes`)
 - `cg_query_timeline` (`viewerScopes`)

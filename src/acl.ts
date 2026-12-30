@@ -16,6 +16,15 @@ export interface ResolvedAclPolicy {
   effectiveDenyScopes: readonly string[];
 }
 
+function normalizeScopeList(values: readonly string[]): string[] {
+  const scopes = new Set<string>();
+  for (const value of values) {
+    const scope = value.trim();
+    if (scope) scopes.add(scope);
+  }
+  return [...scopes];
+}
+
 function resolveScopes(
   override: readonly string[] | undefined,
   envKey: string,
@@ -23,13 +32,9 @@ function resolveScopes(
 ): readonly string[] {
   const values = override ?? process.env[envKey]?.split(",");
   if (!values) return fallback;
-  const scopes = new Set<string>();
-  for (const value of values) {
-    const scope = value.trim();
-    if (scope) scopes.add(scope);
-  }
+  const scopes = normalizeScopeList(values);
   // Only an explicit option, not an empty environment variable, clears defaults.
-  return scopes.size === 0 && override === undefined ? fallback : [...scopes];
+  return scopes.length === 0 && override === undefined ? fallback : scopes;
 }
 
 export function resolveAclPolicy(override?: AclPolicyOptions): ResolvedAclPolicy {
@@ -38,6 +43,29 @@ export function resolveAclPolicy(override?: AclPolicyOptions): ResolvedAclPolicy
     : ["1", "true", "yes", "on"].includes((process.env.CG_STRICT_CODING_AGENT_MODE ?? "").trim().toLowerCase());
   const privateScopes = resolveScopes(override?.privateScopes, "CG_PRIVATE_SCOPES", DEFAULT_PRIVATE_SCOPES);
   const denyScopes = resolveScopes(override?.denyScopes, "CG_DENY_SCOPES", []);
+  const effectiveDenyScopes = strictCodingAgentMode
+    ? [...new Set([...denyScopes, ...privateScopes])]
+    : denyScopes;
+  return { privateScopes, denyScopes, strictCodingAgentMode, effectiveDenyScopes };
+}
+
+export function mergeAclPolicy(
+  base: ResolvedAclPolicy,
+  override?: AclPolicyOptions,
+): ResolvedAclPolicy {
+  if (!override) return base;
+  const strictCodingAgentMode =
+    typeof override.strictCodingAgentMode === "boolean"
+      ? override.strictCodingAgentMode
+      : base.strictCodingAgentMode;
+  const privateScopes =
+    override.privateScopes !== undefined
+      ? normalizeScopeList(override.privateScopes)
+      : base.privateScopes;
+  const denyScopes =
+    override.denyScopes !== undefined
+      ? normalizeScopeList(override.denyScopes)
+      : base.denyScopes;
   const effectiveDenyScopes = strictCodingAgentMode
     ? [...new Set([...denyScopes, ...privateScopes])]
     : denyScopes;

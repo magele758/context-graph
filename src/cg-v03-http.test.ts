@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { GraphStore } from "./graph-store.ts";
 import { createContextGraphServer, type ContextGraphServerInstance } from "./server.ts";
 
 type Json = Record<string, unknown>;
@@ -14,7 +15,14 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
   const jsonHeaders = { "Content-Type": "application/json" };
 
   before(async () => {
-    app = createContextGraphServer({ dataPath: ":memory:", port: 0 });
+    app = createContextGraphServer({
+      dataPath: ":memory:",
+      port: 0,
+      authToken: "",
+      strictCodingAgentMode: false,
+      privateScopes: ["personal:private"],
+      denyScopes: [],
+    });
     const bound = await app.start(0, "127.0.0.1");
     baseUrl = bound.url;
   });
@@ -269,13 +277,13 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
             privateScopes: [privateScope],
             denyScopes: [],
           } : {};
-          aclApp = createContextGraphServer({ dataPath: ":memory:", port: 0, ...strictOptions });
+          aclApp = createContextGraphServer({ dataPath: ":memory:", port: 0, authToken: "", ...strictOptions });
           origin = (await aclApp.start(0, "127.0.0.1")).url;
           graphUrl = `${origin}/v1/graphs/${graphId}`;
           await createGraph(graphId, graphId, origin);
           for (const node of fixtures) {
             const dependsOn = links.filter(([sourceId]) => sourceId === node.id).map(([, targetId]) => targetId);
-            await addNode(graphId, { ...node, kind: "fact", tier: "stable_frame", dependsOn }, origin);
+            aclApp.store.addNode(graphId, { ...node, kind: "fact", tier: "stable_frame", dependsOn });
           }
         });
 
@@ -357,15 +365,22 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
               assert.equal(JSON.stringify(compiled).includes(privateNode.id), false);
             }
 
+            const postWithQuery = (subPath: string, body: Json) => {
+              const requestUrl = new URL(`${graphUrl}${subPath}`);
+              for (const scope of viewerScopes ?? []) requestUrl.searchParams.append("viewerScopes", scope);
+              return writeJson(requestUrl.toString(), body);
+            };
             const timelineGet = await expectJson(await get("/timeline"));
             const timelinePost = await expectJson(await writeJson(`${graphUrl}/timeline`, scopesBody));
-            for (const timeline of [timelineGet, timelinePost]) {
+            const timelinePostQuery = await expectJson(await postWithQuery("/timeline", {}));
+            for (const timeline of [timelineGet, timelinePost, timelinePostQuery]) {
               assert.deepEqual(nodeIds(timeline.entries), visibleIds);
             }
 
             const bundleGet = await expectJson(await get("/knowledge-bundle"));
             const bundlePost = await expectJson(await writeJson(`${graphUrl}/knowledge-bundle`, scopesBody));
-            for (const bundle of [bundleGet, bundlePost]) {
+            const bundlePostQuery = await expectJson(await postWithQuery("/knowledge-bundle", {}));
+            for (const bundle of [bundleGet, bundlePost, bundlePostQuery]) {
               assert.deepEqual(nodeIds(bundle.items), visibleIds);
               const leaf = (bundle.items as Json[]).find((item) => item.nodeId === "public_leaf");
               assert.deepEqual(leaf?.dependsOn, visibleLinks.filter(([source]) => source === "public_leaf")
@@ -394,11 +409,14 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
           });
         }
 
-        it("applies viewer scopes to direct node, edge and conflict writes", async () => {
+        it("applies viewer scopes to direct node, edge, inline-link and conflict writes", async () => {
           const writes = [
             { path: `/nodes/${privateNode.id}`, method: "PATCH", body: { summary: "Updated private summary" } },
             { path: "/edges", method: "POST", body: { sourceId: "public_leaf", targetId: privateNode.id, kind: "depends_on" } },
             { path: "/edges", method: "POST", body: { sourceId: privateNode.id, targetId: "public_anchor", kind: "depends_on" } },
+            { path: "/nodes", method: "POST", body: { id: "inline_dep_blocked", kind: "fact", content: "Inline dep", dependsOn: [privateNode.id] } },
+            { path: "/nodes", method: "POST", body: { id: "inline_conf_blocked", kind: "fact", content: "Inline conflict", conflictsWith: [privateNode.id] } },
+            { path: "/nodes", method: "POST", body: { id: "inline_priv_src_blocked", kind: "fact", content: "Inline private source", aclScopes: [privateScope], dependsOn: ["public_anchor"] } },
             { path: "/conflicts/resolve", method: "POST", body: { winnerNodeId: privateNode.id, loserNodeId: "public_leaf" } },
           ] as const;
           const grant = `?viewerScopes=${encodeURIComponent(privateScope)}`;
@@ -413,7 +431,7 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
           assert.deepEqual(aclApp.store.getRawGraphSnapshot(graphId), original);
 
           if (mode === "normal") {
-            const [patch, incomingEdge, outgoingEdge, resolve] = writes;
+            const [patch, incomingEdge, outgoingEdge, inlineDep, , inlinePrivSrc, resolve] = writes;
             const patched = await expectJson(await writeJson(`${graphUrl}${patch.path}${grant}`, patch.body, patch.method));
             assert.equal((patched.node as Json).content, privateNode.content);
             assert.equal((patched.node as Json).summary, patch.body.summary);
@@ -421,6 +439,10 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
             assert.equal((incoming.edge as Json).targetId, privateNode.id);
             const outgoing = await expectJson(await writeJson(`${graphUrl}${outgoingEdge.path}${grant}`, outgoingEdge.body), 201);
             assert.equal((outgoing.edge as Json).sourceId, privateNode.id);
+            const inlineCreated = await expectJson(await writeJson(`${graphUrl}${inlineDep.path}${grant}`, inlineDep.body), 201);
+            assert.equal((inlineCreated.node as Json).id, inlineDep.body.id);
+            const inlinePrivCreated = await expectJson(await writeJson(`${graphUrl}${inlinePrivSrc.path}${grant}`, inlinePrivSrc.body), 201);
+            assert.equal((inlinePrivCreated.node as Json).id, inlinePrivSrc.body.id);
             const resolved = await expectJson(await writeJson(`${graphUrl}${resolve.path}${grant}`, resolve.body));
             assert.equal((resolved.winner as Json).id, privateNode.id);
             assert.equal((resolved.loser as Json).supersededBy, privateNode.id);
@@ -461,29 +483,167 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     assert.equal(((await readJson(granted)).error as Json).actualHeadNodeId, headId);
   });
 
-  it("omits private edge and retraction references from an ingest response", async () => {
+  it("enforces ACL visibility before committing ingest links and retractions", async () => {
     const graphId = "http_v03_ingest_acl_references";
     const graphUrl = `${baseUrl}/v1/graphs/${graphId}`;
     const scope = "ingest-fixtures";
     const privateId = "private_ingest_target";
+    const privateContent = "Private ingest fixture";
     await createGraph(graphId);
     await addNode(graphId, { id: "public_ingest_target", kind: "fact", scope, content: "Public ingest fixture" });
     await addNode(graphId, {
       id: privateId,
       kind: "fact",
       scope,
-      content: "Private ingest fixture",
+      content: privateContent,
       aclScopes: ["personal:private"],
     });
+    const before = app.store.getRawGraphSnapshot(graphId);
 
-    const result = await expectJson(await writeJson(`${graphUrl}/ingest`, {
-      summaries: [{ id: "ingest_summary", content: "Ingest summary", targetNodeIds: ["public_ingest_target", privateId] }],
+    // Hidden link targets and explicit hidden retractNodeIds must fail atomically with 404 and commit nothing.
+    for (const deniedBody of [
+      {
+        summaries: [{ id: "ingest_summary", content: "Ingest summary", targetNodeIds: ["public_ingest_target", privateId] }],
+        retractScopes: [scope],
+      },
+      { facts: [{ id: "fact_linking_priv", content: "Depends on hidden", dependsOn: [privateId] }] },
+      { taskFrameId: privateId, facts: [{ id: "fact_scoped_priv", content: "Scoped to hidden" }] },
+      { facts: [{ id: "fact_with_retract", content: "Should roll back" }], retractNodeIds: [privateId] },
+    ]) {
+      await expectError(await writeJson(`${graphUrl}/ingest`, deniedBody), "NOT_FOUND", {
+        status: 404,
+        hiddenText: privateContent,
+      });
+    }
+    assert.deepEqual(app.store.getRawGraphSnapshot(graphId), before);
+
+    // retractScopes retracts only visible nodes, leaving hidden nodes untouched in SQLite.
+    const scopedResult = await expectJson(await writeJson(`${graphUrl}/ingest`, {
+      summaries: [{ id: "ingest_summary_pub", content: "Public summary", targetNodeIds: ["public_ingest_target"] }],
       retractScopes: [scope],
     }), 201);
-    assert.equal(JSON.stringify(result).includes(privateId), false);
-    assert.deepEqual(result.retractedNodeIds, ["public_ingest_target"]);
-    assert.deepEqual(edgePairs(result.addedEdges), ["ingest_summary:public_ingest_target"]);
-    assert.ok(edgePairs(app.store.listAllEdgesRaw(graphId)).includes(`ingest_summary:${privateId}`));
+    assert.equal(JSON.stringify(scopedResult).includes(privateId), false);
+    assert.deepEqual(scopedResult.retractedNodeIds, ["public_ingest_target"]);
+    assert.deepEqual(edgePairs(scopedResult.addedEdges), ["ingest_summary_pub:public_ingest_target"]);
+    assert.equal(app.store.getNodeRaw(graphId, "public_ingest_target").status, "retracted");
+    const untouchedPrivate = app.store.getNodeRaw(graphId, privateId);
+    assert.equal(untouchedPrivate.status, "active");
+    assert.equal(untouchedPrivate.validTo, null);
+    assert.equal(untouchedPrivate.invalidatedAt, null);
+    assert.equal(edgePairs(app.store.listAllEdgesRaw(graphId)).some((pair) => pair.includes(privateId)), false);
+
+    // Authorized viewerScopes can link to and retract the private node via ingest.
+    const granted = await expectJson(
+      await writeJson(`${graphUrl}/ingest?viewerScopes=personal:private`, {
+        summaries: [{ id: "ingest_summary_priv", content: "Private summary", targetNodeIds: [privateId] }],
+        retractNodeIds: [privateId],
+      }),
+      201,
+    );
+    assert.deepEqual(granted.retractedNodeIds, [privateId]);
+    assert.deepEqual(edgePairs(granted.addedEdges), [`ingest_summary_priv:${privateId}`]);
+    assert.equal(app.store.getNodeRaw(graphId, privateId).status, "retracted");
+  });
+
+  it("enforces server ACL options when wrapping a caller-supplied GraphStore", async () => {
+    const externalStore = new GraphStore(":memory:", {
+      aclPolicy: { strictCodingAgentMode: false, privateScopes: ["personal:private"], denyScopes: [] },
+    });
+    const graphId = "http_v03_supplied_store_acl";
+    externalStore.createGraph({ id: graphId, name: graphId });
+    externalStore.addNode(graphId, { id: "pub", kind: "fact", content: "SUPPLIED_PUB", aclScopes: [] });
+    externalStore.addNode(graphId, { id: "code", kind: "fact", content: "SUPPLIED_CODE", aclScopes: ["coding:repo"] });
+    externalStore.addNode(graphId, { id: "ops", kind: "fact", content: "SUPPLIED_OPS", aclScopes: ["ops:fleet"] });
+    externalStore.addNode(graphId, { id: "priv", kind: "fact", content: "SUPPLIED_PRIV", aclScopes: ["personal:private"] });
+
+    const suppliedApp = createContextGraphServer({
+      store: externalStore,
+      port: 0,
+      authToken: "",
+      strictCodingAgentMode: true,
+      denyScopes: ["ops:*"],
+    });
+    const bound = await suppliedApp.start(0, "127.0.0.1");
+    try {
+      const restNodes = await expectJson(await fetch(`${bound.url}/v1/graphs/${graphId}/nodes?viewerScopes=*`));
+      assert.deepEqual(nodeIds(restNodes.nodes), ["code", "pub"]);
+      await expectError(
+        await fetch(`${bound.url}/v1/graphs/${graphId}/nodes/priv?viewerScopes=personal:private`),
+        "NOT_FOUND",
+        { status: 404, hiddenText: "SUPPLIED_PRIV" },
+      );
+      await expectError(
+        await fetch(`${bound.url}/v1/graphs/${graphId}/nodes/ops?viewerScopes=ops:fleet`),
+        "NOT_FOUND",
+        { status: 404, hiddenText: "SUPPLIED_OPS" },
+      );
+
+      const compiled = await expectJson(
+        await writeJson(`${bound.url}/v1/graphs/${graphId}/compile`, {
+          viewerScopes: ["*"],
+          recordCacheState: false,
+        }),
+      );
+      assert.ok(String(compiled.promptText).includes("SUPPLIED_CODE"));
+      assert.equal(String(compiled.promptText).includes("SUPPLIED_PRIV"), false);
+      assert.equal(String(compiled.promptText).includes("SUPPLIED_OPS"), false);
+
+      // Streamable HTTP /mcp uses the same merged ACL policy on the caller-supplied store.
+      const mcpRes = await writeJson(`${bound.url}/mcp`, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "cg_expand_node",
+          arguments: { graphId, nodeId: "priv", viewerScopes: ["personal:private"] },
+        },
+      });
+      assert.equal(mcpRes.status, 200);
+      const mcpBody = await readJson(mcpRes);
+      const mcpResult = mcpBody.result as { isError?: boolean; content: Array<{ text: string }> };
+      assert.equal(mcpResult.isError, true);
+      assert.equal((JSON.parse(mcpResult.content[0]!.text) as Json).code, "NOT_FOUND");
+      assert.equal(JSON.stringify(mcpBody).includes("SUPPLIED_PRIV"), false);
+
+      // Caller's original GraphStore remains unmutated.
+      assert.deepEqual(
+        externalStore.listNodes(graphId, { viewerScopes: ["*"] }).map((n) => n.id).sort(),
+        ["code", "ops", "priv", "pub"],
+      );
+    } finally {
+      await suppliedApp.close();
+      // Non-owned store stays usable after server.close(), then caller closes it.
+      assert.equal(externalStore.hasGraph(graphId), true);
+      externalStore.close();
+    }
+  });
+
+  it("applies query viewerScopes on POST timeline and knowledge-bundle and lets body override query", async () => {
+    const graphId = "http_v03_post_query_scopes";
+    const graphUrl = `${baseUrl}/v1/graphs/${graphId}`;
+    await createGraph(graphId);
+    await addNode(graphId, { id: "pub", kind: "fact", content: "PUB_QS", aclScopes: [] });
+    await addNode(graphId, { id: "code", kind: "fact", content: "CODE_QS", aclScopes: ["coding:repo"] });
+    await addNode(graphId, { id: "secret", kind: "fact", content: "SECRET_QS", aclScopes: ["team:secret"] });
+
+    // Query-only viewerScopes restricts POST timeline & knowledge-bundle instead of falling back to default view.
+    const tlCode = await expectJson(await writeJson(`${graphUrl}/timeline?viewerScopes=coding:*`, {}));
+    assert.deepEqual(nodeIds(tlCode.entries), ["code", "pub"]);
+    const tlPublicOnly = await expectJson(await writeJson(`${graphUrl}/timeline?viewerScopes=`, {}));
+    assert.deepEqual(nodeIds(tlPublicOnly.entries), ["pub"]);
+    const tlBodyOverride = await expectJson(
+      await writeJson(`${graphUrl}/timeline?viewerScopes=`, { viewerScopes: ["team:secret"] }),
+    );
+    assert.deepEqual(nodeIds(tlBodyOverride.entries), ["pub", "secret"]);
+
+    const kbCode = await expectJson(await writeJson(`${graphUrl}/knowledge-bundle?viewerScopes=coding:*`, {}));
+    assert.deepEqual(nodeIds(kbCode.items), ["code", "pub"]);
+    const kbPublicOnly = await expectJson(await writeJson(`${graphUrl}/knowledge-bundle?viewerScopes=`, {}));
+    assert.deepEqual(nodeIds(kbPublicOnly.items), ["pub"]);
+    const kbBodyOverride = await expectJson(
+      await writeJson(`${graphUrl}/knowledge-bundle?viewerScopes=`, { viewerScopes: ["team:secret"] }),
+    );
+    assert.deepEqual(nodeIds(kbBodyOverride.items), ["pub", "secret"]);
   });
 
   it("canonicalizes HTTP timeline timestamps with timezone offsets", async () => {
@@ -854,12 +1014,19 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     assert.equal(badAuthority.status, 400);
     assert.equal(((await readJson(badAuthority)).error as Json).code, "VALIDATION_ERROR");
 
-    const badAcl = await fetch(`${baseUrl}/v1/graphs/http_v03_validate/nodes`, {
-      method: "POST",
-      headers: jsonHeaders,
-      body: JSON.stringify({ kind: "fact", content: "x", aclScopes: "team:core" }),
-    });
-    assert.equal(badAcl.status, 400);
+    for (const aclScopes of ["team:core", [""], ["   "], ["team:core", "  "], [123]]) {
+      const badAcl = await fetch(`${baseUrl}/v1/graphs/http_v03_validate/nodes`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ kind: "fact", content: "x", aclScopes }),
+      });
+      assert.equal(badAcl.status, 400, JSON.stringify(aclScopes));
+      assert.equal(((await readJson(badAcl)).error as Json).code, "VALIDATION_ERROR");
+    }
+    assert.deepEqual(
+      ((await readJson(await fetch(`${baseUrl}/v1/graphs/http_v03_validate/nodes`))).nodes as Json[]),
+      [],
+    );
 
     const badEvidence = await fetch(`${baseUrl}/v1/graphs/http_v03_validate/nodes`, {
       method: "POST",
@@ -1035,7 +1202,14 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
 
   it("guards v0.3 routes with Bearer auth and forwards compile ACL options via ingest-artifacts", async () => {
     const token = "cg_v03_http_bearer_secret";
-    const authed = createContextGraphServer({ dataPath: ":memory:", port: 0, authToken: token });
+    const authed = createContextGraphServer({
+      dataPath: ":memory:",
+      port: 0,
+      authToken: token,
+      strictCodingAgentMode: false,
+      privateScopes: ["personal:private"],
+      denyScopes: [],
+    });
     const bound = await authed.start(0, "127.0.0.1");
     const authHeaders = {
       Authorization: `Bearer ${token}`,

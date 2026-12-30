@@ -113,6 +113,7 @@ describe("v0.3 MCP tool surface", () => {
     assert.match(mermaidScopes?.description ?? "", /coding:<repo>/);
     assert.match(mermaidScopes?.description ?? "", /coding:\*/);
     assert.match(mermaidScopes?.description ?? "", /personal:private/);
+    assert.equal(property("cg_resolve_conflict", "viewerScopes")?.type, "array");
   });
 });
 
@@ -380,6 +381,29 @@ describe("v0.3 personal:private redline and scope wildcards", () => {
     assert.ok(
       call("cg_export_mermaid", { graphId: "g", viewerScopes: ["personal:private"] }).mermaid.includes("N_priv"),
     );
+
+    // cg_resolve_conflict refuses to mutate or return ACL-hidden nodes without visibility.
+    store.addEdge("g", { sourceId: "pub", targetId: "priv", kind: "conflicts_with" });
+    for (const pair of [
+      { winnerNodeId: "pub", loserNodeId: "priv" },
+      { winnerNodeId: "priv", loserNodeId: "pub" },
+    ]) {
+      const denied = call("cg_resolve_conflict", { graphId: "g", ...pair });
+      assert.equal(denied.code, "NOT_FOUND");
+      assert.ok(!JSON.stringify(denied).includes("PRIVATE-MARK"));
+    }
+    assertInvalid("cg_resolve_conflict", { winnerNodeId: "pub", loserNodeId: "priv", viewerScopes: "personal:private" });
+    assert.equal(store.getNodeRaw("g", "priv").status, "active");
+    assert.equal(store.getNodeRaw("g", "pub").status, "active");
+    assert.equal(store.listAllEdgesRaw("g", { kind: "conflicts_with" }).length, 1);
+
+    const resolved = call("cg_resolve_conflict", {
+      graphId: "g", winnerNodeId: "pub", loserNodeId: "priv", viewerScopes: ["personal:private"],
+    });
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.loser.status, "superseded");
+    assert.equal(resolved.loser.supersededBy, "pub");
+    assert.equal(store.listAllEdgesRaw("g", { kind: "conflicts_with" }).length, 0);
   });
 
   itWithGraph("matches domain prefix wildcards in viewerScopes", () => {
@@ -418,6 +442,16 @@ describe("v0.3 personal:private redline and scope wildcards", () => {
       assert.equal(expand.code, "NOT_FOUND");
       const mermaid = call("cg_export_mermaid", { graphId: "g", viewerScopes: ["personal:private"] });
       assert.ok(!mermaid.mermaid.includes("N_priv"));
+      store.addEdge("g", { sourceId: "code", targetId: "priv", kind: "conflicts_with" });
+      for (const viewerScopes of [["personal:private", "coding:*"], ["*"]]) {
+        const deniedResolve = call("cg_resolve_conflict", {
+          graphId: "g", winnerNodeId: "code", loserNodeId: "priv", viewerScopes,
+        });
+        assert.equal(deniedResolve.code, "NOT_FOUND");
+        assert.ok(!JSON.stringify(deniedResolve).includes("PRIVATE-MARK"));
+      }
+      assert.equal(store.getNodeRaw("g", "priv").status, "active");
+      assert.equal(store.listAllEdgesRaw("g", { kind: "conflicts_with" }).length, 1);
     } finally {
       if (previous === undefined) delete process.env.CG_STRICT_CODING_AGENT_MODE;
       else process.env.CG_STRICT_CODING_AGENT_MODE = previous;

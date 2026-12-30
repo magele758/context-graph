@@ -310,6 +310,7 @@ export const MCP_TOOLS = [
         graphId: { type: "string" },
         winnerNodeId: { type: "string" },
         loserNodeId: { type: "string" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
       },
       required: ["graphId", "winnerNodeId", "loserNodeId"],
     },
@@ -758,10 +759,15 @@ export class ContextGraphMcpSession {
         return this.store.expandNode(graphId, nodeId, { viewerScopes });
       }
       case "cg_resolve_conflict": {
-        const res = this.store.resolveConflict(requireNonEmptyString(args.graphId, "graphId"), {
-          winnerNodeId: requireNonEmptyString(args.winnerNodeId, "winnerNodeId"),
-          loserNodeId: requireNonEmptyString(args.loserNodeId, "loserNodeId"),
-        });
+        const graphId = requireNonEmptyString(args.graphId, "graphId");
+        const winnerNodeId = requireNonEmptyString(args.winnerNodeId, "winnerNodeId");
+        const loserNodeId = requireNonEmptyString(args.loserNodeId, "loserNodeId");
+        const viewerScopes = viewerScopesArg(args.viewerScopes);
+        const res = this.store.resolveConflict(
+          graphId,
+          { winnerNodeId, loserNodeId },
+          { viewerScopes },
+        );
         return {
           ok: true,
           winner: withoutEmbedding(res.winner),

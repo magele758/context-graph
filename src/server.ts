@@ -2,7 +2,13 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { gunzipSync } from "node:zlib";
-import { canonicalizeIsoTimestamp, validateTtlOptions, type AclPolicyOptions } from "./acl.ts";
+import {
+  canonicalizeIsoTimestamp,
+  isNodeVisibleToScopes,
+  mergeAclPolicy,
+  validateTtlOptions,
+  type AclPolicyOptions,
+} from "./acl.ts";
 import {
   ingestToolArtifacts,
   pruneTrajectoryEvents,
@@ -477,6 +483,45 @@ function validateAllowUntrustedContent(value: unknown): void {
   }
 }
 
+const INLINE_NODE_EDGE_FIELDS = [
+  "dependsOn",
+  "scopedTo",
+  "summarizes",
+  "elaborates",
+  "conflictsWith",
+] as const;
+
+function validateInlineNodeEdgeTargets(body: Record<string, unknown>): string[] {
+  const targets: string[] = [];
+  for (const field of INLINE_NODE_EDGE_FIELDS) {
+    const raw = body[field];
+    if (raw === undefined) continue;
+    if (
+      !Array.isArray(raw) ||
+      !raw.every((item) => typeof item === "string" && item.trim().length > 0)
+    ) {
+      validationError(`'${field}' must be an array of non-empty strings`);
+    }
+    const trimmed = raw.map((item) => item.trim());
+    body[field] = trimmed;
+    targets.push(...trimmed);
+  }
+  return targets;
+}
+
+function applyServerAclPolicy(store: GraphStore, aclPolicy: AclPolicyOptions): GraphStore {
+  const getAclPolicy = () => mergeAclPolicy(store.getAclPolicy(), aclPolicy);
+  return new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === "getAclPolicy") return getAclPolicy;
+      return Reflect.get(target, prop, receiver);
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value);
+    },
+  });
+}
+
 function validateAddNodeV03Fields(body: Record<string, unknown>): void {
   if (body.authorId !== undefined && body.authorId !== null && typeof body.authorId !== "string") {
     validationError("'authorId' must be a string or null");
@@ -487,8 +532,11 @@ function validateAddNodeV03Fields(body: Record<string, unknown>): void {
     }
   }
   if (body.aclScopes !== undefined) {
-    if (!Array.isArray(body.aclScopes) || !body.aclScopes.every((scope) => typeof scope === "string")) {
-      validationError("'aclScopes' must be an array of strings");
+    if (
+      !Array.isArray(body.aclScopes) ||
+      !body.aclScopes.every((scope) => typeof scope === "string" && scope.trim().length > 0)
+    ) {
+      validationError("'aclScopes' must be an array of non-empty strings");
     }
   }
   if (body.expectedParentNodeId !== undefined) {
@@ -531,7 +579,11 @@ export function createContextGraphServer(
       denyScopes: denyScopes ?? aclPolicy?.denyScopes,
     };
   }
-  const store = options.store ?? new GraphStore(dataPath, { aclPolicy });
+  const store = options.store
+    ? aclPolicy
+      ? applyServerAclPolicy(options.store, aclPolicy)
+      : options.store
+    : new GraphStore(dataPath, { aclPolicy });
   const startedAtMs = Date.now();
   const authToken =
     options.authToken !== undefined
@@ -736,6 +788,20 @@ export function createContextGraphServer(
         if (subPath === "nodes" && method === "POST") {
           const body = await readJsonBody(req);
           validateAddNodeV03Fields(body);
+          const inlineTargets = validateInlineNodeEdgeTargets(body);
+          if (inlineTargets.length > 0) {
+            store.getGraph(graphId);
+            const candidateId =
+              typeof body.id === "string" && body.id.trim().length > 0 ? body.id.trim() : undefined;
+            const candidateAclScopes = Array.isArray(body.aclScopes) ? (body.aclScopes as string[]) : [];
+            if (!isNodeVisibleToScopes({ aclScopes: candidateAclScopes }, viewerScopes, store.getAclPolicy())) {
+              throw new NotFoundError(`Node '${candidateId ?? "new"}' not found in graph '${graphId}'`);
+            }
+            for (const targetId of inlineTargets) {
+              if (candidateId !== undefined && targetId === candidateId) continue;
+              store.getNode(graphId, targetId, { viewerScopes });
+            }
+          }
           try {
             const { id } = store.addNode(graphId, body as unknown as AddNodeInput);
             const node = findVisibleNode(store, graphId, id, viewerScopes) ?? { id };
@@ -812,22 +878,8 @@ export function createContextGraphServer(
         if (subPath === "ingest" && method === "POST") {
           const body = await readJsonBody(req);
           validateAllowUntrustedContent(body.allowUntrustedContent);
-          const result = store.ingestTurn(graphId, body as unknown as IngestTurnInput);
-          const visibility = new Map<string, boolean>();
-          const isVisible = (nodeId: string): boolean => {
-            const cached = visibility.get(nodeId);
-            if (cached !== undefined) return cached;
-            const visible = findVisibleNode(store, graphId, nodeId, viewerScopes) !== undefined;
-            visibility.set(nodeId, visible);
-            return visible;
-          };
-          sendJson(res, 201, {
-            ok: true,
-            ...result,
-            addedEdges: result.addedEdges.filter(({ sourceId, targetId }) => isVisible(sourceId) && isVisible(targetId)),
-            supersededNodeIds: result.supersededNodeIds.filter(isVisible),
-            retractedNodeIds: result.retractedNodeIds.filter(isVisible),
-          }, origin);
+          const result = store.ingestTurn(graphId, body as unknown as IngestTurnInput, { viewerScopes });
+          sendJson(res, 201, { ok: true, ...result }, origin);
           return;
         }
 
@@ -845,6 +897,7 @@ export function createContextGraphServer(
           const compiled =
             body.compile === true
               ? compileContext(store, {
+                  ...(viewerScopes !== undefined ? { viewerScopes } : {}),
                   ...(validatedCompileOpts ?? {}),
                   graphId,
                 })
@@ -911,6 +964,7 @@ export function createContextGraphServer(
           const body = await readJsonBody(req);
           const validatedOpts = validateCompileOptions(body);
           const compiled = compileContext(store, {
+            ...(viewerScopes !== undefined ? { viewerScopes } : {}),
             ...validatedOpts,
             graphId,
           });
@@ -919,10 +973,11 @@ export function createContextGraphServer(
         }
 
         if ((subPath === "timeline" && method === "GET") || (subPath === "timeline" && method === "POST")) {
+          const queryOpts = parseTimelineQuery(parsedUrl.searchParams);
           const opts =
             method === "GET"
-              ? parseTimelineQuery(parsedUrl.searchParams)
-              : parseTimelineBody(await readJsonBody(req));
+              ? queryOpts
+              : { ...queryOpts, ...parseTimelineBody(await readJsonBody(req)) };
           const entries = store.queryTimeline(graphId, opts);
           sendJson(res, 200, { ok: true, graphId, entries }, origin);
           return;
@@ -931,25 +986,32 @@ export function createContextGraphServer(
         if (subPath === "conflicts/resolve" && method === "POST") {
           const body = await readJsonBody(req);
           const input = parseResolveConflictBody(body);
-          store.getNode(graphId, input.winnerNodeId, { viewerScopes });
-          store.getNode(graphId, input.loserNodeId, { viewerScopes });
-          const { supersedesEdge } = store.resolveConflict(graphId, input);
-          const winner = store.getNode(graphId, input.winnerNodeId, { viewerScopes });
-          const loser = store.getNode(graphId, input.loserNodeId, { viewerScopes });
+          const bodyScopes = validateCompileOptions({ viewerScopes: body.viewerScopes }).viewerScopes;
+          const { winner, loser, supersedesEdge } = store.resolveConflict(graphId, input, {
+            viewerScopes: bodyScopes ?? viewerScopes,
+          });
           sendJson(res, 200, { ok: true, winner, loser, supersedesEdge }, origin);
           return;
         }
 
         if (subPath === "fork" && method === "POST") {
           const body = await readJsonBody(req);
-          const result = store.forkGraph(graphId, parseForkGraphBody(body));
+          const forkInput = parseForkGraphBody(body);
+          if (forkInput.viewerScopes === undefined && viewerScopes !== undefined) {
+            forkInput.viewerScopes = viewerScopes;
+          }
+          const result = store.forkGraph(graphId, forkInput);
           sendJson(res, 201, { ok: true, ...result }, origin);
           return;
         }
 
         if (subPath === "merge" && method === "POST") {
           const body = await readJsonBody(req);
-          const result = store.mergeGraph(graphId, parseMergeGraphBody(body));
+          const mergeInput = parseMergeGraphBody(body);
+          if (mergeInput.viewerScopes === undefined && viewerScopes !== undefined) {
+            mergeInput.viewerScopes = viewerScopes;
+          }
+          const result = store.mergeGraph(graphId, mergeInput);
           sendJson(res, 200, { ok: true, ...result }, origin);
           return;
         }
@@ -958,10 +1020,11 @@ export function createContextGraphServer(
           (subPath === "knowledge-bundle" && method === "GET") ||
           (subPath === "knowledge-bundle" && method === "POST")
         ) {
+          const queryOpts = parseKnowledgeBundleQuery(parsedUrl.searchParams);
           const opts =
             method === "GET"
-              ? parseKnowledgeBundleQuery(parsedUrl.searchParams)
-              : parseKnowledgeBundleBody(await readJsonBody(req));
+              ? queryOpts
+              : { ...queryOpts, ...parseKnowledgeBundleBody(await readJsonBody(req)) };
           const bundle = store.exportKnowledgeBundle(graphId, opts);
           sendJson(res, 200, { ok: true, ...bundle }, origin);
           return;

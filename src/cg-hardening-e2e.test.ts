@@ -207,6 +207,7 @@ async function withHarness<T>(
   const app = createContextGraphServer({
     dataPath: ":memory:",
     port: 0,
+    authToken: "",
     ...serverOptions,
   });
   const bound = await app.start(0, "127.0.0.1");
@@ -220,6 +221,37 @@ async function withHarness<T>(
     });
   } finally {
     await app.close();
+  }
+}
+
+async function withMockNow<T>(
+  initialMs: number,
+  fn: (advanceMs: (deltaMs: number) => void) => Promise<T>,
+): Promise<T> {
+  const RealDate = globalThis.Date;
+  let nowMs = initialMs;
+  const MockDate = new Proxy(RealDate, {
+    construct(target, argArray, newTarget) {
+      if (argArray.length === 0) {
+        return new target(nowMs);
+      }
+      return Reflect.construct(target, argArray, newTarget);
+    },
+    apply() {
+      return new RealDate(nowMs).toString();
+    },
+    get(target, prop, receiver) {
+      if (prop === "now") return () => nowMs;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  globalThis.Date = MockDate;
+  try {
+    return await fn((deltaMs: number) => {
+      nowMs += deltaMs;
+    });
+  } finally {
+    globalThis.Date = RealDate;
   }
 }
 
@@ -1105,6 +1137,106 @@ async function assertFullAclAudit(
       assert.ok(rawTargetNodes.some((n) => n.id === PRIVATE_AUX_NODE_ID), `${ctx} ${layer} merge copied private aux node`);
       assert.ok(rawTargetEdges.some((e) => e.sourceId === PRIVATE_NODE_ID && e.targetId === "src_pub"), `${ctx} ${layer} merge copied priv->pub edge`);
       assert.ok(rawTargetEdges.some((e) => e.sourceId === PRIVATE_NODE_ID && e.targetId === PRIVATE_AUX_NODE_ID), `${ctx} ${layer} merge copied priv->priv edge`);
+    }
+  }
+
+  // 12. cg_resolve_conflict (MCP session + Streamable HTTP /mcp) & REST POST /conflicts/resolve
+  //     on the seeded mixed-visibility conflict (`pub_conflict` <-> `PRIVATE_NODE_ID`).
+  if (!expectVisible) {
+    const missingMcp = mcpCallRaw(h.session, "cg_resolve_conflict", {
+      graphId,
+      winnerNodeId: "pub_conflict",
+      loserNodeId: "nonexistent_node_id",
+      ...scopeArg,
+    });
+    for (const pair of [
+      { winnerNodeId: "pub_conflict", loserNodeId: PRIVATE_NODE_ID },
+      { winnerNodeId: PRIVATE_NODE_ID, loserNodeId: "pub_conflict" },
+    ]) {
+      const mcpResolve = mcpCallRaw(h.session, "cg_resolve_conflict", {
+        graphId,
+        ...pair,
+        ...scopeArg,
+      });
+      assert.equal(mcpResolve.isError, true, `${ctx} MCP resolveConflict should error`);
+      assert.equal(mcpResolve.parsed.code, "NOT_FOUND", `${ctx} MCP resolveConflict code`);
+      assertNonePresent(mcpResolve.raw, PRIVATE_CONTENT_MARKERS, `${ctx} MCP resolveConflict`);
+      if (pair.loserNodeId === PRIVATE_NODE_ID) {
+        assert.equal(
+          String(mcpResolve.parsed.message).replaceAll(PRIVATE_NODE_ID, "nonexistent_node_id"),
+          String(missingMcp.parsed.message),
+          `${ctx} MCP resolveConflict error parity`,
+        );
+      }
+
+      const httpMcpResolve = await httpMcpCallRaw(h.baseUrl, "cg_resolve_conflict", {
+        graphId,
+        ...pair,
+        ...scopeArg,
+      });
+      assert.equal(httpMcpResolve.isError, true, `${ctx} HTTP MCP resolveConflict should error`);
+      assert.equal(httpMcpResolve.parsed.code, "NOT_FOUND", `${ctx} HTTP MCP resolveConflict code`);
+      assertNonePresent(httpMcpResolve.raw, PRIVATE_CONTENT_MARKERS, `${ctx} HTTP MCP resolveConflict`);
+
+      const httpResolve = await httpJson(`${h.baseUrl}/v1/graphs/${graphId}/conflicts/resolve${qs}`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify(pair),
+      });
+      assert.equal(httpResolve.status, 404, `${ctx} REST resolveConflict status`);
+      assert.equal((httpResolve.body.error as Json).code, "NOT_FOUND", `${ctx} REST resolveConflict code`);
+      assertNonePresent(httpResolve.raw, PRIVATE_CONTENT_MARKERS, `${ctx} REST resolveConflict`);
+    }
+
+    // Seeded conflict nodes and edge must remain completely unmutated in raw SQLite.
+    assert.equal(h.store.getNodeRaw(graphId, PRIVATE_NODE_ID).status, "active", `${ctx} private node still active`);
+    assert.equal(h.store.getNodeRaw(graphId, "pub_conflict").status, "active", `${ctx} pub_conflict still active`);
+    assert.ok(
+      h.store.listAllEdgesRaw(graphId).some((e) => e.id === "edge_pub_conflict_priv"),
+      `${ctx} conflict edge still intact`,
+    );
+  } else {
+    // Verify authorized MCP + Streamable HTTP /mcp conflict resolution on isolated graphs without mutating graphId.
+    for (const [layer, viaHttp] of [
+      ["mcp", false],
+      ["http-mcp", true],
+    ] as const) {
+      const resolveGraphId = `resolve_${layer}_${suffix}`;
+      h.store.createGraph({ id: resolveGraphId, name: resolveGraphId });
+      h.store.addNode(resolveGraphId, {
+        id: "pub_c",
+        kind: "fact",
+        content: "PUB_CONFLICT_OK",
+        aclScopes: [],
+      });
+      h.store.addNode(resolveGraphId, {
+        id: PRIVATE_NODE_ID,
+        kind: "decision",
+        content: PRIVATE_CONTENT,
+        aclScopes: ["personal:private"],
+      });
+      h.store.addEdge(resolveGraphId, {
+        sourceId: "pub_c",
+        targetId: PRIVATE_NODE_ID,
+        kind: "conflicts_with",
+      });
+      const res = viaHttp
+        ? await httpMcpCallRaw(h.baseUrl, "cg_resolve_conflict", {
+            graphId: resolveGraphId,
+            winnerNodeId: "pub_c",
+            loserNodeId: PRIVATE_NODE_ID,
+            ...scopeArg,
+          })
+        : mcpCallRaw(h.session, "cg_resolve_conflict", {
+            graphId: resolveGraphId,
+            winnerNodeId: "pub_c",
+            loserNodeId: PRIVATE_NODE_ID,
+            ...scopeArg,
+          });
+      assert.equal(res.isError, false, `${ctx} ${layer} authorized resolveConflict`);
+      assert.equal((res.parsed.loser as Json).status, "superseded");
+      assert.equal((res.parsed.loser as Json).supersededBy, "pub_c");
+      assert.equal(h.store.listAllEdgesRaw(resolveGraphId, { kind: "conflicts_with" }).length, 0);
     }
   }
 }
@@ -2201,55 +2333,72 @@ describe("cg-hardening-e2e: 4. End-to-end TTL flow", () => {
     });
   });
 
-  it("transitions a wall-clock short-TTL node from live included to expired out_of_temporal_window across Store, HTTP, and MCP", async () => {
-    await withHarness({}, async ({ store, session, baseUrl }) => {
-      store.createGraph({ id: "ttl_live", name: "TTL Live" });
-      const created = store.addNode("ttl_live", {
-        id: "short_live",
-        kind: "fact",
-        tier: "working_subgraph",
-        content: "SHORT_WALL_CLOCK_TTL",
-        ttlSeconds: 0.45,
+  it("transitions a short-TTL node deterministically from live included to expired out_of_temporal_window across Store, HTTP, and MCP", async () => {
+    await withMockNow(Date.now(), async (advanceMs) => {
+      await withHarness({}, async ({ store, session, baseUrl }) => {
+        store.createGraph({ id: "ttl_live", name: "TTL Live" });
+        const created = store.addNode("ttl_live", {
+          id: "short_live",
+          kind: "fact",
+          tier: "working_subgraph",
+          content: "SHORT_WALL_CLOCK_TTL",
+          ttlSeconds: 0.45,
+        });
+
+        const beforeStore = compileContext(store, { graphId: "ttl_live", maxTokens: 2000 });
+        const beforeHttp = (await httpJson(`${baseUrl}/v1/graphs/ttl_live/compile`, {
+          method: "POST",
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ maxTokens: 2000 }),
+        })).body as unknown as CompileResult;
+        const beforeMcp = mcpCallRaw(session, "cg_compile_context", {
+          graphId: "ttl_live",
+          maxTokens: 2000,
+        }).parsed as unknown as CompileResult;
+        for (const [label, res] of [
+          ["store", beforeStore],
+          ["http", beforeHttp],
+          ["mcp", beforeMcp],
+        ] as const) {
+          assert.ok(res.promptText.includes("SHORT_WALL_CLOCK_TTL"), `${label} includes live node before expiry`);
+        }
+
+        advanceMs(600);
+
+        const afterStore = compileContext(store, { graphId: "ttl_live", maxTokens: 2000 });
+        const afterHttp = (await httpJson(`${baseUrl}/v1/graphs/ttl_live/compile`, {
+          method: "POST",
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ maxTokens: 2000 }),
+        })).body as unknown as CompileResult;
+        const afterMcp = mcpCallRaw(session, "cg_compile_context", {
+          graphId: "ttl_live",
+          maxTokens: 2000,
+        }).parsed as unknown as CompileResult;
+
+        for (const [label, res] of [
+          ["store", afterStore],
+          ["http", afterHttp],
+          ["mcp", afterMcp],
+        ] as const) {
+          assert.equal(res.promptText.includes("SHORT_WALL_CLOCK_TTL"), false, `${label} excludes expired live node`);
+          assert.equal(
+            res.excludedNodes.find((e) => e.id === "short_live")?.reason,
+            "out_of_temporal_window",
+            `${label} marks out_of_temporal_window`,
+          );
+          assert.equal(res.diagnostics.temporalFilteredCount, 1, `${label} temporalFilteredCount=1`);
+        }
+
+        const historical = compileContext(store, {
+          graphId: "ttl_live",
+          maxTokens: 2000,
+          asOfValidTime: created.validFrom,
+        });
+        assert.ok(historical.zone2Nodes.some((n) => n.id === "short_live"));
+        assert.equal(historical.excludedNodes.length, 0);
+        assert.ok(historical.promptText.includes("SHORT_WALL_CLOCK_TTL"));
       });
-
-      const beforeExpiry = compileContext(store, { graphId: "ttl_live", maxTokens: 2000 });
-      assert.ok(beforeExpiry.promptText.includes("SHORT_WALL_CLOCK_TTL"));
-
-      await new Promise((resolve) => setTimeout(resolve, 600));
-
-      const afterStore = compileContext(store, { graphId: "ttl_live", maxTokens: 2000 });
-      const afterHttp = (await httpJson(`${baseUrl}/v1/graphs/ttl_live/compile`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify({ maxTokens: 2000 }),
-      })).body as unknown as CompileResult;
-      const afterMcp = mcpCallRaw(session, "cg_compile_context", {
-        graphId: "ttl_live",
-        maxTokens: 2000,
-      }).parsed as unknown as CompileResult;
-
-      for (const [label, res] of [
-        ["store", afterStore],
-        ["http", afterHttp],
-        ["mcp", afterMcp],
-      ] as const) {
-        assert.equal(res.promptText.includes("SHORT_WALL_CLOCK_TTL"), false, `${label} excludes expired live node`);
-        assert.equal(
-          res.excludedNodes.find((e) => e.id === "short_live")?.reason,
-          "out_of_temporal_window",
-          `${label} marks out_of_temporal_window`,
-        );
-        assert.equal(res.diagnostics.temporalFilteredCount, 1, `${label} temporalFilteredCount=1`);
-      }
-
-      const historical = compileContext(store, {
-        graphId: "ttl_live",
-        maxTokens: 2000,
-        asOfValidTime: created.validFrom,
-      });
-      assert.ok(historical.zone2Nodes.some((n) => n.id === "short_live"));
-      assert.equal(historical.excludedNodes.length, 0);
-      assert.ok(historical.promptText.includes("SHORT_WALL_CLOCK_TTL"));
     });
   });
 });
