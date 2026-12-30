@@ -217,7 +217,7 @@ interface InternalAddNodeOptions {
   explicitSupersedeIds?: string[];
   skipResourceSupersession?: boolean;
   skipSecurityGuard?: boolean;
-  viewerAccess?: ViewerAccessContext;
+  viewerAccess: ViewerAccessContext;
   enforceEdgeVisibility?: boolean;
 }
 
@@ -228,18 +228,6 @@ function normalizeScopeSet(scopes: readonly string[]): string[] {
     if (scope) normalized.add(scope);
   }
   return [...normalized].sort();
-}
-
-function sharesProtectedScopes(
-  node: Pick<GraphNode, "aclScopes">,
-  incomingScopes: readonly string[],
-  policy: ResolvedAclPolicy,
-): boolean {
-  return node.aclScopes.every((value) => {
-    const scope = value.trim();
-    return incomingScopes.includes(scope) ||
-      !hasPrivateOrDeniedScope({ aclScopes: [scope] }, policy);
-  });
 }
 
 function canCopyAclInto(
@@ -407,12 +395,6 @@ export class GraphStore {
     } finally {
       this.#scopedWriteOptions = previous;
     }
-  }
-
-  private getWriteViewerAccess(opts?: ExpandNodeOptions): ViewerAccessContext | undefined {
-    const effective = this.#scopedWriteOptions ?? opts;
-    if (effective === undefined) return undefined;
-    return { viewerScopes: effective.viewerScopes, policy: this.getEffectiveAclPolicy() };
   }
 
   private resolveWriteViewerAccess(opts?: ExpandNodeOptions): ViewerAccessContext {
@@ -923,17 +905,11 @@ export class GraphStore {
     );
   }
 
-  private maxVisibleTurn(graphId: string, viewerAccess?: ViewerAccessContext): number {
-    if (viewerAccess) {
-      const rows = this.db
-        .prepare("SELECT turn, acl_scopes_json FROM nodes WHERE graph_id = ? ORDER BY turn DESC")
-        .all(graphId) as unknown as Array<Pick<RawNodeRow, "turn" | "acl_scopes_json">>;
-      return rows.find((row) => this.isRowVisible(row, viewerAccess))?.turn ?? 0;
-    }
-    const row = this.db
-      .prepare("SELECT COALESCE(MAX(turn), 0) AS turn FROM nodes WHERE graph_id = ?")
-      .get(graphId) as Pick<RawNodeRow, "turn">;
-    return row.turn;
+  private maxVisibleTurn(graphId: string, viewerAccess: ViewerAccessContext): number {
+    const rows = this.db
+      .prepare("SELECT turn, acl_scopes_json FROM nodes WHERE graph_id = ? ORDER BY turn DESC")
+      .all(graphId) as unknown as Array<Pick<RawNodeRow, "turn" | "acl_scopes_json">>;
+    return rows.find((row) => this.isRowVisible(row, viewerAccess))?.turn ?? 0;
   }
 
   private findCorrectionTargets(
@@ -941,9 +917,8 @@ export class GraphStore {
     corrections: readonly CorrectionOperation[],
     preferredScope: string,
     activeTaskScope: string | null,
+    viewerAccess: ViewerAccessContext,
     incomingAclScopes: readonly string[] = [],
-    policy = this.getEffectiveAclPolicy(),
-    viewerAccess?: ViewerAccessContext,
     inheritTargetAcl = false,
   ): MatchedCorrectionTarget[] {
     if (corrections.length === 0) return [];
@@ -952,16 +927,11 @@ export class GraphStore {
       .all(graphId) as unknown as RawNodeRow[];
     const candidates = activeRows
       .map((r) => this.hydrateNode(r))
-      .filter((node) => {
-        if (!isEligibleCorrectionTarget(node)) return false;
-        if (viewerAccess && !isNodeVisibleToScopes(node, viewerAccess.viewerScopes, viewerAccess.policy)) {
-          return false;
-        }
-        if (inheritTargetAcl) {
-          return viewerAccess ? true : sharesProtectedScopes(node, incomingAclScopes, policy);
-        }
-        return canCopyAclInto(node, incomingAclScopes, policy);
-      });
+      .filter((node) =>
+        isEligibleCorrectionTarget(node) &&
+        isNodeVisibleToScopes(node, viewerAccess.viewerScopes, viewerAccess.policy) &&
+        (inheritTargetAcl || canCopyAclInto(node, incomingAclScopes, viewerAccess.policy)),
+      );
     if (candidates.length === 0) return [];
 
     // Match each operation independently against active candidates, then aggregate per target node
@@ -1087,7 +1057,7 @@ export class GraphStore {
   private addNodeInternal(
     graphId: string,
     input: AddNodeInput,
-    internalOpts?: InternalAddNodeOptions,
+    internalOpts: InternalAddNodeOptions,
   ): { node: GraphNode; autoEdges: GraphEdge[]; supersededIds: string[] } {
     if (!NODE_KINDS.includes(input.kind)) {
       throw new ContextGraphError(
@@ -1141,10 +1111,13 @@ export class GraphStore {
     }
 
     let metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
-    if (!internalOpts?.skipSecurityGuard) {
+    if (!internalOpts.skipSecurityGuard) {
       validateAllowUntrustedContent(input.allowUntrustedContent);
       const guard = assertSafeWriteContent(
         {
+          id: input.id,
+          scope: input.scope,
+          authorId: input.authorId,
           content: input.content,
           summary: input.summary,
           stub: input.stub,
@@ -1162,8 +1135,7 @@ export class GraphStore {
           .filter((scope): scope is string => typeof scope === "string" && scope.trim().length > 0)
           .map((scope) => scope.trim())
       : [];
-    const viewerAccess = internalOpts?.viewerAccess;
-    const policy = viewerAccess?.policy ?? this.getEffectiveAclPolicy();
+    const { viewerAccess } = internalOpts;
     const seqRow = this.db
       .prepare("SELECT COALESCE(MAX(seq), 0) as max_seq FROM nodes WHERE graph_id = ?")
       .get(graphId) as { max_seq: number };
@@ -1190,12 +1162,7 @@ export class GraphStore {
       priorActiveForResource = this.db
         .prepare("SELECT * FROM nodes WHERE graph_id = ? AND resource_key = ? AND status = 'active' ORDER BY seq ASC")
         .all(graphId, resourceKey) as unknown as RawNodeRow[];
-      priorActiveForResource = priorActiveForResource.filter((row) => {
-        const candidate = { aclScopes: this.parseJsonArray(row.acl_scopes_json) as string[] };
-        return viewerAccess
-          ? isNodeVisibleToScopes(candidate, viewerAccess.viewerScopes, policy)
-          : sharesProtectedScopes(candidate, aclScopes, policy);
-      });
+      priorActiveForResource = priorActiveForResource.filter((row) => this.isRowVisible(row, viewerAccess));
       activeHead = priorActiveForResource[priorActiveForResource.length - 1];
       if (activeHead && (input.expectedParentNodeId !== undefined || input.expectedVersion !== undefined)) {
         casConflict =
@@ -1218,7 +1185,7 @@ export class GraphStore {
 
     // Automatic conversational correction supersession for direct `addNode` / HTTP `/nodes` / MCP `cg_add_node`
     const canAutoCorrect =
-      !internalOpts?.skipAutoCorrection &&
+      !internalOpts.skipAutoCorrection &&
       status === "active" &&
       priorActiveForResource.length === 0 &&
       (!input.conflictsWith || input.conflictsWith.length === 0) &&
@@ -1238,9 +1205,8 @@ export class GraphStore {
           decomposed.corrections,
           scope,
           activeTaskScope,
-          aclScopes,
-          policy,
           viewerAccess,
+          aclScopes,
         );
         if (matchedTargets.length > 0) {
           const primary = matchedTargets[0]!;
@@ -1298,7 +1264,7 @@ export class GraphStore {
       }
     }
 
-    if (!internalOpts?.skipSecurityGuard && content !== input.content) {
+    if (!internalOpts.skipSecurityGuard && content !== input.content) {
       const guard = assertSafeWriteContent({ content }, { allowUntrustedContent: input.allowUntrustedContent });
       if (guard) attachSecurityGuard(metadata, guard);
     }
@@ -1318,7 +1284,7 @@ export class GraphStore {
         version = target.version + 1;
       }
     }
-    if (internalOpts?.explicitSupersedeIds && internalOpts.explicitSupersedeIds.length > 0) {
+    if (internalOpts.explicitSupersedeIds?.length) {
       const verStmt = this.db.prepare(
         "SELECT version FROM nodes WHERE graph_id = ? AND id = ?",
       );
@@ -1330,8 +1296,17 @@ export class GraphStore {
       }
     }
 
-    const summary = input.summary?.trim() || deriveSummary(content, kind, resourceKey);
-    const stub = input.stub?.trim() || deriveStub(id, kind, resourceKey, version, summary);
+    const suppliedSummary = input.summary?.trim();
+    const suppliedStub = input.stub?.trim();
+    const summary = suppliedSummary || deriveSummary(content, kind, resourceKey);
+    const stub = suppliedStub || deriveStub(id, kind, resourceKey, version, summary);
+    if (!internalOpts.skipSecurityGuard && (!suppliedSummary || !suppliedStub)) {
+      const guard = assertSafeWriteContent(
+        { summary: suppliedSummary ? undefined : summary, stub: suppliedStub ? undefined : stub },
+        { allowUntrustedContent: input.allowUntrustedContent },
+      );
+      if (guard) attachSecurityGuard(metadata, guard);
+    }
 
     const tokens = Math.max(1, countTokens(content));
     const summaryTokens = Math.max(1, countTokens(summary));
@@ -1397,7 +1372,7 @@ export class GraphStore {
     const supersededIds: string[] = [];
     const supersededIdSet = new Set<string>();
 
-    const preserveActiveHeads = casConflict || authorityGuardNodes.length > 0 || internalOpts?.skipResourceSupersession === true;
+    const preserveActiveHeads = casConflict || authorityGuardNodes.length > 0 || internalOpts.skipResourceSupersession === true;
     for (const prev of preserveActiveHeads ? [] : priorActiveForResource) {
       const edge = this.addEdgeInternal(graphId, {
         sourceId: id,
@@ -1456,7 +1431,7 @@ export class GraphStore {
       supersededIds.push(target.id);
     }
 
-    for (const targetId of internalOpts?.explicitSupersedeIds ?? []) {
+    for (const targetId of internalOpts.explicitSupersedeIds ?? []) {
       if (targetId === id || supersededIdSet.has(targetId)) continue;
       const edge = this.addEdgeInternal(graphId, {
         sourceId: id,
@@ -1469,7 +1444,7 @@ export class GraphStore {
       supersededIds.push(targetId);
     }
 
-    const edgeAccess = internalOpts?.enforceEdgeVisibility ? viewerAccess : undefined;
+    const edgeAccess = internalOpts.enforceEdgeVisibility ? viewerAccess : undefined;
     for (const targetId of input.dependsOn ?? []) {
       autoEdges.push(this.addEdgeInternal(graphId, { sourceId: id, targetId, kind: "depends_on" }, edgeAccess));
     }
@@ -1492,12 +1467,12 @@ export class GraphStore {
 
   addNode(graphId: string, input: AddNodeInput, opts?: ExpandNodeOptions): GraphNode {
     this.ensureGraphExists(graphId);
-    const viewerAccess = this.getWriteViewerAccess(opts);
+    const viewerAccess = this.resolveWriteViewerAccess(opts);
     return this.runInTransaction(() =>
       this.addNodeInternal(
         graphId,
         input,
-        viewerAccess ? { viewerAccess, enforceEdgeVisibility: true } : undefined,
+        { viewerAccess, enforceEdgeVisibility: true },
       ).node,
     );
   }
@@ -1518,7 +1493,13 @@ export class GraphStore {
       );
       validateAllowUntrustedContent(patch.allowUntrustedContent);
       const guard = assertSafeWriteContent(
-        { content: patch.content, summary: patch.summary, stub: patch.stub, metadata: patch.metadata },
+        {
+          scope: patch.scope,
+          content: patch.content,
+          summary: patch.summary,
+          stub: patch.stub,
+          metadata: patch.metadata,
+        },
         { allowUntrustedContent: patch.allowUntrustedContent },
       );
       const content = patch.content ?? existing.content;
@@ -1607,9 +1588,13 @@ export class GraphStore {
   }
 
   deleteNode(graphId: string, nodeId: string, opts?: ExpandNodeOptions): boolean {
+    this.ensureGraphExists(graphId);
     const viewerAccess = this.resolveWriteViewerAccess(opts);
     return this.runInTransaction(() => {
-      this.requireVisibleNodeRaw(graphId, nodeId, viewerAccess.viewerScopes, viewerAccess.policy);
+      const row = this.db
+        .prepare("SELECT acl_scopes_json FROM nodes WHERE graph_id = ? AND id = ?")
+        .get(graphId, nodeId) as Pick<RawNodeRow, "acl_scopes_json"> | undefined;
+      if (!row || !this.isRowVisible(row, viewerAccess)) return false;
       const res = this.db
         .prepare("DELETE FROM nodes WHERE graph_id = ? AND id = ?")
         .run(graphId, nodeId);
@@ -1656,6 +1641,7 @@ export class GraphStore {
         400,
       );
     }
+    assertSafeWriteContent({ id: input.id, metadata: input.metadata });
 
     const srcRow = this.db
       .prepare("SELECT id, version, valid_from, acl_scopes_json FROM nodes WHERE graph_id = ? AND id = ?")
@@ -1772,12 +1758,16 @@ export class GraphStore {
    */
   ingestTurn(
     graphId: string,
-    input: IngestTurnInput,
+    input: IngestTurnInput & Pick<AddNodeInput, "authorId">,
     opts?: ExpandNodeOptions,
   ): IngestTurnResult {
     this.ensureGraphExists(graphId);
     const { allowUntrustedContent } = input;
     validateAllowUntrustedContent(allowUntrustedContent);
+    assertSafeWriteContent(
+      { scope: input.scope, authorId: input.authorId },
+      { allowUntrustedContent },
+    );
     const viewerAccess = this.resolveWriteViewerAccess(opts);
     const policy = viewerAccess.policy;
     const isNodeVisible = (node: Pick<GraphNode, "aclScopes">): boolean =>
@@ -1795,7 +1785,8 @@ export class GraphStore {
       const supersededSet = new Set<string>();
       const retractedIds: string[] = [];
 
-      const addTurnNode = (node: AddNodeInput, internalOpts?: InternalAddNodeOptions) =>
+      type TurnAddNodeOptions = Omit<InternalAddNodeOptions, "viewerAccess" | "enforceEdgeVisibility">;
+      const addTurnNode = (node: AddNodeInput, internalOpts?: TurnAddNodeOptions) =>
         this.addNodeInternal(
           graphId,
           { ...node, allowUntrustedContent },
@@ -1876,7 +1867,7 @@ export class GraphStore {
         }
 
         const guard = assertSafeWriteContent({ content: text }, { allowUntrustedContent });
-        const addDecomposedNode = (node: AddNodeInput, opts: InternalAddNodeOptions) => {
+        const addDecomposedNode = (node: AddNodeInput, opts: TurnAddNodeOptions) => {
           if (guard) {
             node.metadata = { ...node.metadata, securityGuard: guard };
           }
@@ -1924,9 +1915,8 @@ export class GraphStore {
             [op],
             effectiveScope,
             activeTaskScope,
-            [],
-            policy,
             viewerAccess,
+            [],
             true,
           );
           if (matchedTargets.length > 0) {
@@ -2493,7 +2483,11 @@ export class GraphStore {
           validTo: source.validTo,
           evidenceRefs: source.evidenceRefs,
           metadata,
-        }, { skipAutoCorrection: true, skipSecurityGuard: true });
+        }, {
+          skipAutoCorrection: true,
+          skipSecurityGuard: true,
+          viewerAccess: { viewerScopes: input.viewerScopes, policy },
+        });
         idMap.set(source.id, copied.node.id);
       }
       for (const edge of this.listAllEdgesRaw(parentGraphId)) {

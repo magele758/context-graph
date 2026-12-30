@@ -1701,7 +1701,8 @@ describe("cg-hardening-e2e: 2. personal:private zero-leak audit", () => {
             () => defaultStore.updateNode(g, PRIVATE_NODE_ID, { summary: "FORBIDDEN_EDIT" }, opts),
             `default updateNode [${tag}]`,
           );
-          assertNotFoundHidden(() => defaultStore.deleteNode(g, "priv_del", opts), `default deleteNode [${tag}]`);
+          assert.equal(defaultStore.deleteNode(g, "priv_del", opts), false, `default hidden deleteNode [${tag}]`);
+          assert.equal(defaultStore.deleteNode(g, "missing", opts), false, `default missing deleteNode [${tag}]`);
           assertNotFoundHidden(
             () =>
               defaultStore.addEdge(
@@ -1755,8 +1756,9 @@ describe("cg-hardening-e2e: 2. personal:private zero-leak audit", () => {
           () => defaultStore.updateNode(g, "code_a", { summary: "FORBIDDEN_CODE_EDIT" }, { viewerScopes: ["ops:fleet"] }),
           "default updateNode mismatched scope coding",
         );
-        assertNotFoundHidden(
-          () => defaultStore.deleteNode(g, "code_a", { viewerScopes: ["ops:fleet"] }),
+        assert.equal(
+          defaultStore.deleteNode(g, "code_a", { viewerScopes: ["ops:fleet"] }),
+          false,
           "default deleteNode mismatched scope coding",
         );
 
@@ -1802,6 +1804,7 @@ describe("cg-hardening-e2e: 2. personal:private zero-leak audit", () => {
         assert.equal(resolved.loser.status, "superseded");
         assert.equal(resolved.loser.supersededBy, "pub_a");
         assert.equal(defaultStore.deleteNode(g, "priv_del", privOpts), true);
+        assert.equal(defaultStore.deleteNode(g, "priv_del", privOpts), false);
         assert.equal(defaultStore.listAllNodesRaw(g).some((n) => n.id === "priv_del"), false);
 
         // deleteGraph still rejects personal:private because code_a is outside caller's scopes; '*' succeeds.
@@ -1831,7 +1834,8 @@ describe("cg-hardening-e2e: 2. personal:private zero-leak audit", () => {
             () => store.updateNode(g, PRIVATE_NODE_ID, { summary: "STRICT_EDIT" }, opts),
             `${modeTag} updateNode [${tag}]`,
           );
-          assertNotFoundHidden(() => store.deleteNode(g, "priv_del", opts), `${modeTag} deleteNode [${tag}]`);
+          assert.equal(store.deleteNode(g, "priv_del", opts), false, `${modeTag} hidden deleteNode [${tag}]`);
+          assert.equal(store.deleteNode(g, "missing", opts), false, `${modeTag} missing deleteNode [${tag}]`);
           assertNotFoundHidden(
             () =>
               store.addEdge(g, { sourceId: PRIVATE_NODE_ID, targetId: "pub_a", kind: "depends_on" }, opts),
@@ -2675,6 +2679,49 @@ describe("cg-hardening-e2e: 3. Write security guard across Store, HTTP, and MCP"
       );
 
       assertNoSecretLeak(store.listAllNodesRaw("guard_mcp"), "guard_mcp raw db");
+    });
+  });
+
+  it("rejects unsafe node IDs and edge metadata across MCP transports without persisting or echoing them", async () => {
+    await withHarness({}, async ({ store, baseUrl }) => {
+      const graphId = store.createGraph({ name: "MCP write guard fields" }).id;
+      const source = store.addNode(graphId, { kind: "fact", content: "Safe source." });
+      const target = store.addNode(graphId, { kind: "fact", content: "Safe target." });
+      const nodesBefore = store.listAllNodesRaw(graphId);
+      const stdio = new StdioJsonRpcClient(store);
+      try {
+        for (const [value, code] of [
+          [FAKE_OPENAI_SECRET, "SECRET_DETECTED"],
+          [INJECTION_TEXT, "INJECTION_DETECTED"],
+        ] as const) {
+          const unsafeNode = { graphId, id: value, kind: "fact", content: "Safe node body." };
+          const unsafeEdge = {
+            graphId,
+            sourceId: source.id,
+            targetId: target.id,
+            kind: "depends_on",
+            metadata: { nested: { description: value } },
+          };
+          for (const [name, args] of [
+            ["cg_add_node", unsafeNode],
+            ["cg_link_nodes", unsafeEdge],
+          ] as const) {
+            const stdioResult = await stdioMcpCallRaw(stdio, name, args);
+            const httpResult = await httpMcpCallRaw(baseUrl, name, args);
+            for (const [transport, result] of [["stdio", stdioResult], ["HTTP", httpResult]] as const) {
+              const label = `${transport} ${name} ${code}`;
+              assert.equal(result.isError, true, label);
+              assert.equal(result.parsed.ok, false, label);
+              assert.equal(result.parsed.code, code, label);
+              assertNonePresent(result.raw, [...SECRET_LEAK_NEEDLES, INJECTION_TEXT], label);
+            }
+            assert.deepEqual(store.listAllNodesRaw(graphId), nodesBefore, `${name} left node IDs and stubs intact`);
+            assert.deepEqual(store.listAllEdgesRaw(graphId), [], `${name} persisted no edge metadata`);
+          }
+        }
+      } finally {
+        stdio.stop();
+      }
     });
   });
 

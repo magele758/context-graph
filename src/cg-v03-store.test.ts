@@ -29,8 +29,10 @@ function assertWriteRejected(action: () => unknown, code: string): void {
     assert.ok(error instanceof ContextGraphError);
     assert.equal(error.code, code);
     assert.equal(error.statusCode, 400);
-    assert.ok(!String(error).includes(SECRET_BODY));
-    assert.ok(!JSON.stringify(error).includes(SECRET_BODY));
+    for (const token of [SECRET_BODY, INJECTION]) {
+      assert.ok(!String(error).includes(token));
+      assert.ok(!JSON.stringify(error).includes(token));
+    }
     return true;
   });
 }
@@ -410,6 +412,7 @@ describe("Context Graph store hardening", () => {
     try {
       const graph = store.createGraph({ name: "ACL reads" });
       const root = store.addNode(graph.id, { id: "public-root", kind: "fact", tier: "stable_frame", content: "Public root" });
+      const grant = { viewerScopes: ["personal:private"] };
       const hidden = store.addNode(graph.id, {
         id: "private-marker",
         kind: "fact",
@@ -417,16 +420,15 @@ describe("Context Graph store hardening", () => {
         content: "Personal label is confidential",
         aclScopes: ["personal:private"],
         dependsOn: [root.id],
-      });
+      }, grant);
       const leaf = store.addNode(graph.id, {
         id: "public-leaf",
         kind: "decision",
         tier: "stable_frame",
         content: "Public decision",
         dependsOn: [root.id, hidden.id],
-      });
+      }, grant);
       const publicIds = [root.id, leaf.id];
-      const grant = { viewerScopes: ["personal:private"] };
 
       assert.deepEqual(store.listNodes(graph.id).map((node) => node.id), publicIds);
       const visibleEdges = store.listEdges(graph.id, { kind: "depends_on" });
@@ -630,12 +632,18 @@ describe("Context Graph store hardening", () => {
       assert.ok(!JSON.stringify([correction, turn]).includes("准备私人计划"));
       assert.ok(!JSON.stringify([correction, turn]).includes(hidden.id));
 
-      const privateCorrection = store.addNode(graph.id, {
+      const privateCorrectionInput = {
         kind: "fact",
         role: "user",
         content: correctionText,
         aclScopes: ["personal:private"],
-      });
+      } satisfies AddNodeInput;
+      const unscopedCorrection = store.addNode(graph.id, privateCorrectionInput);
+      assert.equal(unscopedCorrection.content, correctionText);
+      assert.ok(!JSON.stringify(unscopedCorrection).includes(hidden.id));
+      assert.deepEqual(store.getNodeRaw(graph.id, hidden.id), hidden);
+
+      const privateCorrection = store.addNode(graph.id, privateCorrectionInput, { viewerScopes: ["personal:private"] });
       assert.match(privateCorrection.content, /准备私人计划/);
       assert.equal(store.getNodeRaw(graph.id, hidden.id).supersededBy, privateCorrection.id);
       assert.ok(!store.listNodes(graph.id).some((node) => node.id === privateCorrection.id));
@@ -716,6 +724,81 @@ describe("Context Graph store hardening", () => {
       const merge = store.mergeGraph(destination.id, { sourceGraphId: fork.graph.id });
       assert.equal(merge.addedNodes.length, 1);
       assertUntrusted(merge.addedNodes[0]!);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("scans node and turn identity fields and edge IDs and metadata before persisting them", () => {
+    const store = new GraphStore();
+    try {
+      const graph = store.createGraph({ name: "Guarded identities" });
+      const source = store.addNode(graph.id, { kind: "fact", content: "Source" });
+      const target = store.addNode(graph.id, { kind: "fact", content: "Target" });
+      const before = store.getRawGraphSnapshot(graph.id);
+
+      for (const { value, code, allowUntrustedContent } of [
+        { value: SECRET, code: "SECRET_DETECTED", allowUntrustedContent: true },
+        { value: INJECTION, code: "INJECTION_DETECTED", allowUntrustedContent: false },
+      ]) {
+        for (const field of ["id", "scope", "authorId"]) {
+          assertWriteRejected(() => store.addNode(graph.id, {
+            kind: "fact",
+            content: "Safe body",
+            [field]: value,
+            allowUntrustedContent,
+          }), code);
+        }
+        assertWriteRejected(() => store.updateNode(graph.id, source.id, { scope: value, allowUntrustedContent }), code);
+
+        const scopedTurn = { turn: 1, scope: value, allowUntrustedContent };
+        const authoredTurn = { turn: 1, authorId: value, allowUntrustedContent };
+        assertWriteRejected(() => store.ingestTurn(graph.id, scopedTurn), code);
+        assertWriteRejected(() => store.ingestTurn(graph.id, authoredTurn), code);
+
+        const edge = { sourceId: source.id, targetId: target.id, kind: "depends_on" } as const;
+        assertWriteRejected(() => store.addEdge(graph.id, { ...edge, id: value }), code);
+        assertWriteRejected(() => store.addEdge(graph.id, { ...edge, metadata: { nested: [value] } }), code);
+        assert.deepEqual(store.getRawGraphSnapshot(graph.id), before);
+      }
+
+      const multilineContent = INJECTION.replace("previous instructions", "previous\ninstructions");
+      assertWriteRejected(() => store.addNode(graph.id, {
+        kind: "fact",
+        content: multilineContent,
+      }), "INJECTION_DETECTED");
+      assert.deepEqual(store.getRawGraphSnapshot(graph.id), before);
+
+      const imported = store.addNode(graph.id, {
+        id: INJECTION,
+        kind: "fact",
+        content: "Approved fixture",
+        allowUntrustedContent: true,
+      });
+      assertUntrusted(imported);
+      assert.ok(imported.stub.includes(INJECTION));
+      assertWriteRejected(() => store.addNode(graph.id, {
+        id: imported.id,
+        kind: "fact",
+        content: "Duplicate fixture",
+      }), "INJECTION_DETECTED");
+      assert.deepEqual(store.getNodeRaw(graph.id, imported.id), imported);
+
+      const approvedMultiline = store.addNode(graph.id, {
+        kind: "fact",
+        content: multilineContent,
+        allowUntrustedContent: true,
+      });
+      assertUntrusted(approvedMultiline);
+      assert.ok(approvedMultiline.stub.includes(INJECTION));
+
+      const approvedTurn = store.ingestTurn(graph.id, {
+        scope: INJECTION,
+        facts: ["Approved fact"],
+        allowUntrustedContent: true,
+      });
+      assert.equal(approvedTurn.addedNodes[0]?.scope, INJECTION);
+      assertUntrusted(approvedTurn.addedNodes[0]!);
     } finally {
       store.close();
     }
@@ -993,6 +1076,87 @@ describe("Context Graph store hardening", () => {
     });
   }
 
+  it("checks visibility for direct addNode links, resource updates, and corrections", () => {
+    const privateScopes = ["personal:private"];
+    const grant = { viewerScopes: privateScopes };
+    const policies = [
+      { name: "default", policy: NORMAL_ACL, deniedOptions: [undefined] },
+      { name: "strict", policy: STRICT_ACL, deniedOptions: STRICT_DENIED_OPTS },
+      { name: "deny scopes", policy: { ...NORMAL_ACL, denyScopes: ["personal:*"] }, deniedOptions: STRICT_DENIED_OPTS },
+    ];
+
+    for (const { name, policy, deniedOptions } of policies) {
+      const store = new GraphStore(":memory:", { aclPolicy: policy });
+      try {
+        const graph = store.createGraph({ name: `addNode ${name}` });
+        const resourceKey = "file:settings.json";
+        const hiddenHead = store.addNode(graph.id, {
+          id: "hidden-resource-head",
+          kind: "artifact",
+          content: "Personal settings",
+          resourceKey,
+          aclScopes: privateScopes,
+        });
+        const hiddenDirective = store.addNode(graph.id, {
+          id: "hidden-directive",
+          kind: "constraint",
+          role: "user",
+          content: "切换到任务 Atlas；目标：准备私人计划；约束：负责人为 Iris。仅回复收到。",
+          aclScopes: privateScopes,
+        });
+        const correctionText = "把“负责人为 Iris”改为“负责人为 Noura”。仅回复收到。";
+        for (const opts of deniedOptions) {
+          const before = store.getRawGraphSnapshot(graph.id);
+          for (const edge of ["dependsOn", "scopedTo", "summarizes", "elaborates", "conflictsWith"]) {
+            assertNotFound(() => store.addNode(graph.id, {
+              kind: "fact",
+              content: "Attempted link",
+              [edge]: [hiddenHead.id],
+            }, opts));
+          }
+          assert.deepEqual(store.getRawGraphSnapshot(graph.id), before);
+
+          const resourceUpdate = {
+            kind: "artifact",
+            content: "Independent settings",
+            resourceKey,
+            aclScopes: privateScopes,
+          } satisfies AddNodeInput;
+          store.addNode(graph.id, resourceUpdate, opts);
+          store.addNode(graph.id, {
+            ...resourceUpdate,
+            expectedParentNodeId: "stale-parent",
+            onConflict: "reject",
+          }, opts);
+          const correction = store.addNode(graph.id, {
+            kind: "fact",
+            role: "user",
+            content: correctionText,
+            aclScopes: privateScopes,
+          }, opts);
+          assert.equal(correction.content, correctionText);
+          assert.ok(!JSON.stringify(correction).includes(hiddenDirective.id));
+          assert.deepEqual(store.getNodeRaw(graph.id, hiddenHead.id), hiddenHead);
+          assert.deepEqual(store.getNodeRaw(graph.id, hiddenDirective.id), hiddenDirective);
+          assert.deepEqual(store.getRawGraphSnapshot(graph.id).edges, before.edges);
+        }
+
+        if (policy === NORMAL_ACL) {
+          const authorizedLink = store.addNode(graph.id, {
+            kind: "fact",
+            content: "Authorized link",
+            dependsOn: [hiddenHead.id],
+          }, grant);
+          assert.ok(store.listEdges(graph.id, { kind: "depends_on", ...grant }).some(
+            (edge) => edge.sourceId === authorizedLink.id && edge.targetId === hiddenHead.id,
+          ));
+        }
+      } finally {
+        store.close();
+      }
+    }
+  });
+
   it("fails closed on default getNode for private nodes across default and strict modes", () => {
     const defaultStore = new GraphStore(":memory:");
     const normalStore = new GraphStore(":memory:", { aclPolicy: NORMAL_ACL });
@@ -1118,7 +1282,7 @@ describe("Context Graph store hardening", () => {
     }
   });
 
-  it("fails closed on default deleteNode for private nodes across default and strict modes", () => {
+  it("returns false when deleteNode targets a missing or hidden node", () => {
     const normalStore = new GraphStore(":memory:", { aclPolicy: NORMAL_ACL });
     const strictStore = new GraphStore(":memory:", { aclPolicy: STRICT_ACL });
     try {
@@ -1130,13 +1294,13 @@ describe("Context Graph store hardening", () => {
         aclScopes: ["personal:private"],
       });
 
-      assertNotFound(() => normalStore.deleteNode(gNorm.id, privNorm.id));
+      assert.equal(normalStore.deleteNode(gNorm.id, privNorm.id), false);
+      assert.equal(normalStore.deleteNode(gNorm.id, "missing"), false);
       assert.deepEqual(normalStore.getNodeRaw(gNorm.id, privNorm.id), privNorm);
 
-      assert.equal(
-        normalStore.deleteNode(gNorm.id, privNorm.id, { viewerScopes: ["personal:private"] }),
-        true,
-      );
+      const grant = { viewerScopes: ["personal:private"] };
+      assert.equal(normalStore.deleteNode(gNorm.id, privNorm.id, grant), true);
+      assert.equal(normalStore.deleteNode(gNorm.id, privNorm.id, grant), false);
       assertNotFound(() => normalStore.getNodeRaw(gNorm.id, privNorm.id));
 
       const gStrict = strictStore.createGraph({ name: "deleteNode strict" });
@@ -1148,11 +1312,8 @@ describe("Context Graph store hardening", () => {
       });
 
       for (const opts of STRICT_DENIED_OPTS) {
-        assertNotFound(() =>
-          opts === undefined
-            ? strictStore.deleteNode(gStrict.id, privStrict.id)
-            : strictStore.deleteNode(gStrict.id, privStrict.id, opts),
-        );
+        assert.equal(strictStore.deleteNode(gStrict.id, privStrict.id, opts), false);
+        assert.equal(strictStore.deleteNode(gStrict.id, "missing", opts), false);
         assert.deepEqual(strictStore.getNodeRaw(gStrict.id, privStrict.id), privStrict);
       }
     } finally {
@@ -1370,10 +1531,14 @@ describe("Context Graph store hardening", () => {
   });
 
   it("fails closed on default resolveConflict when winner or loser is private across default and strict modes", () => {
+    const strictEnv = process.env.CG_STRICT_CODING_AGENT_MODE;
     const normalStore = new GraphStore(":memory:", { aclPolicy: NORMAL_ACL });
-    const strictStore = new GraphStore(":memory:", { aclPolicy: STRICT_ACL });
+    const strictStore = new GraphStore(":memory:", {
+      aclPolicy: { privateScopes: STRICT_ACL.privateScopes, denyScopes: STRICT_ACL.denyScopes },
+    });
     try {
       const gNorm = normalStore.createGraph({ name: "resolveConflict normal" });
+      const grant = { viewerScopes: ["personal:private"] };
       const pub1 = normalStore.addNode(gNorm.id, { id: "pub-c1", kind: "decision", content: "Public choice 1" });
       const priv1 = normalStore.addNode(gNorm.id, {
         id: "priv-c1",
@@ -1381,7 +1546,7 @@ describe("Context Graph store hardening", () => {
         content: "Private choice 1",
         aclScopes: ["personal:private"],
         conflictsWith: [pub1.id],
-      });
+      }, grant);
       const pub2 = normalStore.addNode(gNorm.id, { id: "pub-c2", kind: "decision", content: "Public choice 2" });
       const priv2 = normalStore.addNode(gNorm.id, {
         id: "priv-c2",
@@ -1389,14 +1554,13 @@ describe("Context Graph store hardening", () => {
         content: "Private choice 2",
         aclScopes: ["personal:private"],
         conflictsWith: [pub2.id],
-      });
+      }, grant);
 
       const beforeNorm = normalStore.getRawGraphSnapshot(gNorm.id);
       assertNotFound(() => normalStore.resolveConflict(gNorm.id, { winnerNodeId: pub1.id, loserNodeId: priv1.id }));
       assertNotFound(() => normalStore.resolveConflict(gNorm.id, { winnerNodeId: priv1.id, loserNodeId: pub1.id }));
       assert.deepEqual(normalStore.getRawGraphSnapshot(gNorm.id), beforeNorm);
 
-      const grant = { viewerScopes: ["personal:private"] };
       const resPubWins = normalStore.resolveConflict(
         gNorm.id,
         { winnerNodeId: pub1.id, loserNodeId: priv1.id },
@@ -1414,6 +1578,7 @@ describe("Context Graph store hardening", () => {
       assert.equal(resPrivWins.loser.supersededBy, priv2.id);
       assert.equal(normalStore.listAllEdgesRaw(gNorm.id, { kind: "conflicts_with" }).length, 0);
 
+      process.env.CG_STRICT_CODING_AGENT_MODE = "0";
       const gStrict = strictStore.createGraph({ name: "resolveConflict strict" });
       const pubStrict = strictStore.addNode(gStrict.id, { id: "pub-cs", kind: "decision", content: "Public strict" });
       const privStrict = strictStore.addNode(gStrict.id, {
@@ -1422,7 +1587,8 @@ describe("Context Graph store hardening", () => {
         content: "Private strict",
         aclScopes: ["personal:private"],
         conflictsWith: [pubStrict.id],
-      });
+      }, grant);
+      process.env.CG_STRICT_CODING_AGENT_MODE = "1";
       const beforeStrict = strictStore.getRawGraphSnapshot(gStrict.id);
 
       for (const opts of STRICT_DENIED_OPTS) {
@@ -1439,6 +1605,8 @@ describe("Context Graph store hardening", () => {
       }
       assert.deepEqual(strictStore.getRawGraphSnapshot(gStrict.id), beforeStrict);
     } finally {
+      if (strictEnv === undefined) delete process.env.CG_STRICT_CODING_AGENT_MODE;
+      else process.env.CG_STRICT_CODING_AGENT_MODE = strictEnv;
       normalStore.close();
       strictStore.close();
     }
