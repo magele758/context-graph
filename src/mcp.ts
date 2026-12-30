@@ -5,8 +5,9 @@ import {
   validateIngestArtifactsOptions,
   validateToolEvents,
 } from "./artifact-engine.ts";
+import { canonicalizeIsoTimestamp, validateTtlOptions } from "./acl.ts";
 import { compileContext, validateCompileOptions } from "./compiler.ts";
-import { GraphStore, isNodeVisibleToScopes } from "./graph-store.ts";
+import { GraphStore } from "./graph-store.ts";
 import {
   ConflictError,
   ContextGraphError,
@@ -14,7 +15,6 @@ import {
   EVIDENCE_REF_KINDS,
   NODE_AUTHORITIES,
   NODE_KINDS,
-  NotFoundError,
   type AddEdgeInput,
   type AddNodeInput,
   type CreateGraphInput,
@@ -49,15 +49,11 @@ export interface JsonRpcResponse {
   };
 }
 
-/** tools/list page 1 is the pre-v0.3 surface; v0.3 tools follow `nextCursor`. */
-const CORE_TOOL_COUNT = 8;
-const V03_TOOLS_CURSOR = "v0.3";
-
 const VIEWER_SCOPES_SCHEMA = {
   type: "array",
   items: { type: "string" },
   description:
-    "Only public nodes and nodes sharing one of these ACL scopes are visible ('*' sees all). Omit to disable filtering.",
+    "Only public nodes and nodes sharing one of these ACL scopes are visible ('*' sees all). Standard domain scopes are coding:<repo>, ops:fleet and personal:private; prefix wildcards like coding:* match a whole domain. personal:private nodes stay hidden unless their exact scope is requested here (or '*' is granted), and are always blocked in strict coding-agent mode.",
 } as const;
 
 export const MCP_TOOLS = [
@@ -120,6 +116,12 @@ export const MCP_TOOLS = [
         },
         validFrom: { type: "string", description: "ISO date, or datetime with timezone." },
         validTo: { type: ["string", "null"], description: "Exclusive end of validity." },
+        ttlSeconds: { type: "number", description: "Expire the node this many seconds after validFrom." },
+        ttlDays: { type: "number", description: "Expire the node this many days after validFrom (mutually exclusive with ttlSeconds)." },
+        allowUntrustedContent: {
+          type: "boolean",
+          description: "Store prompt-injection-like content as untrusted metadata instead of rejecting it. Plaintext secrets are always rejected.",
+        },
         evidenceRefs: {
           type: "array",
           items: {
@@ -185,6 +187,10 @@ export const MCP_TOOLS = [
         },
         retractNodeIds: { type: "array", items: { type: "string" } },
         retractScopes: { type: "array", items: { type: "string" } },
+        allowUntrustedContent: {
+          type: "boolean",
+          description: "Store prompt-injection-like content as untrusted metadata instead of rejecting it. Plaintext secrets are always rejected.",
+        },
       },
       required: ["graphId"],
     },
@@ -227,6 +233,10 @@ export const MCP_TOOLS = [
         prune: { type: "boolean" },
         compile: { type: "boolean" },
         compileOptions: { type: "object" },
+        allowUntrustedContent: {
+          type: "boolean",
+          description: "Store prompt-injection-like content as untrusted metadata instead of rejecting it. Plaintext secrets are always rejected.",
+        },
       },
       required: ["graphId", "events"],
     },
@@ -269,6 +279,7 @@ export const MCP_TOOLS = [
       properties: {
         graphId: { type: "string" },
         includeInactive: { type: "boolean" },
+        viewerScopes: VIEWER_SCOPES_SCHEMA,
       },
       required: ["graphId"],
     },
@@ -395,6 +406,11 @@ function optionalString(field: string, value: unknown): string | undefined {
   return value;
 }
 
+function optionalBoolean(field: string, value: unknown): boolean | undefined {
+  if (value !== undefined && typeof value !== "boolean") throw invalid(`'${field}' must be a boolean`);
+  return value;
+}
+
 function validateEvidenceRefs(raw: unknown): EvidenceRef[] {
   if (!Array.isArray(raw)) {
     throw invalid("'evidenceRefs' must be an array");
@@ -424,23 +440,10 @@ function validateEvidenceRefs(raw: unknown): EvidenceRef[] {
   return refs;
 }
 
-const NAIVE_ISO_DATETIME_RE =
-  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
-
 /** Persist and query timestamps in UTC so equivalent offsets compare as the same instant. */
 function canonicalTimestamp(field: string, value: unknown): string | undefined {
   if (value === undefined) return undefined;
-  try {
-    const { asOfValidTime } = validateCompileOptions({ asOfValidTime: value });
-    const trimmed = asOfValidTime!;
-    const normalized = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
-    const instant = NAIVE_ISO_DATETIME_RE.test(normalized)
-      ? new Date(`${normalized}Z`)
-      : new Date(normalized);
-    return instant.toISOString();
-  } catch {
-    throw invalid(`'${field}' must be an ISO date, or datetime with timezone`);
-  }
+  return canonicalizeIsoTimestamp(value, field);
 }
 
 function viewerScopesArg(value: unknown): string[] | undefined {
@@ -472,6 +475,8 @@ function toAddNodeInput(args: Record<string, unknown>): AddNodeInput {
       ? undefined
       : requireNonEmptyString(args.expectedParentNodeId, "expectedParentNodeId");
   const id = args.id === undefined ? undefined : requireNonEmptyString(args.id, "id");
+  optionalBoolean("allowUntrustedContent", args.allowUntrustedContent);
+  validateTtlOptions(args.ttlSeconds, args.ttlDays);
   return {
     ...args,
     ...(id !== undefined ? { id } : {}),
@@ -579,17 +584,10 @@ export class ContextGraphMcpSession {
       if (req.method === "tools/list") {
         if (isNotification) return null;
         const cursor = req.params?.cursor;
-        if (cursor !== undefined && cursor !== V03_TOOLS_CURSOR) {
+        if (cursor !== undefined) {
           return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid cursor" } };
         }
-        return {
-          jsonrpc: "2.0",
-          id,
-          result:
-            cursor === undefined
-              ? { tools: MCP_TOOLS.slice(0, CORE_TOOL_COUNT), nextCursor: V03_TOOLS_CURSOR }
-              : { tools: MCP_TOOLS.slice(CORE_TOOL_COUNT) },
-        };
+        return { jsonrpc: "2.0", id, result: { tools: [...MCP_TOOLS] } };
       }
 
       if (req.method === "tools/call") {
@@ -672,6 +670,7 @@ export class ContextGraphMcpSession {
       }
       case "cg_ingest_turn": {
         const graphId = requireNonEmptyString(args.graphId, "graphId");
+        optionalBoolean("allowUntrustedContent", args.allowUntrustedContent);
         const { graphId: _ignored, ...rest } = args;
         const res = this.store.ingestTurn(graphId, rest as unknown as IngestTurnInput);
         return { ok: true, ...res };
@@ -748,18 +747,15 @@ export class ContextGraphMcpSession {
       case "cg_export_mermaid": {
         const graphId = requireNonEmptyString(args.graphId, "graphId");
         const includeInactive = args.includeInactive !== false;
-        const mermaid = this.store.toMermaid(graphId, { includeInactive });
+        const viewerScopes = viewerScopesArg(args.viewerScopes);
+        const mermaid = this.store.toMermaid(graphId, { includeInactive, viewerScopes });
         return { ok: true, graphId, mermaid };
       }
       case "cg_expand_node": {
         const graphId = requireNonEmptyString(args.graphId, "graphId");
         const nodeId = requireNonEmptyString(args.nodeId, "nodeId");
         const viewerScopes = viewerScopesArg(args.viewerScopes);
-        if (viewerScopes && !isNodeVisibleToScopes(this.store.getNode(graphId, nodeId), viewerScopes)) {
-          // Same answer as a missing node, so hidden IDs are not confirmed.
-          throw new NotFoundError(`Node '${nodeId}' not found in graph '${graphId}'`);
-        }
-        return this.store.expandNode(graphId, nodeId);
+        return this.store.expandNode(graphId, nodeId, { viewerScopes });
       }
       case "cg_resolve_conflict": {
         const res = this.store.resolveConflict(requireNonEmptyString(args.graphId, "graphId"), {
