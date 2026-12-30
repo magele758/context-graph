@@ -6,6 +6,7 @@ import {
   compileContext,
   isNodeInTemporalWindow,
   validateCompileOptions,
+  type CompileResult,
 } from "./index.ts";
 
 function sleep(ms: number): Promise<void> {
@@ -18,6 +19,111 @@ function zone1Section(promptText: string): string {
   const end = promptText.indexOf(endTag);
   assert.ok(start >= 0 && end > start, "promptText must contain zone_1_stable_prefix");
   return promptText.slice(start, end + endTag.length);
+}
+
+function compiledNodeIds(res: CompileResult): string[] {
+  return [...res.zone1Nodes, ...res.zone2Nodes].map((n) => n.id).sort();
+}
+
+function assertPartitionInvariant(res: CompileResult): void {
+  assert.equal(
+    res.diagnostics.activeCandidates +
+      (res.diagnostics.aclFilteredCount ?? 0) +
+      (res.diagnostics.temporalFilteredCount ?? 0) +
+      res.diagnostics.supersededOccluded +
+      res.diagnostics.retractedPruned,
+    res.diagnostics.totalGraphNodes,
+    "diagnostics counts must form an exact partition of totalGraphNodes",
+  );
+}
+
+const ACL_ENV_KEYS = [
+  "CG_STRICT_CODING_AGENT_MODE",
+  "CG_PRIVATE_SCOPES",
+  "CG_DENY_SCOPES",
+] as const;
+
+function saveAndClearAclEnv(): () => void {
+  const saved = new Map<string, string | undefined>();
+  for (const key of ACL_ENV_KEYS) {
+    saved.set(key, process.env[key]);
+    delete process.env[key];
+  }
+  return () => {
+    for (const key of ACL_ENV_KEYS) {
+      const prev = saved.get(key);
+      if (prev === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = prev;
+      }
+    }
+  };
+}
+
+function assertNoLeakage(
+  res: CompileResult,
+  forbiddenSubstrings: readonly string[],
+  forbiddenNodeIds: readonly string[],
+  options?: { allowExcludedIds?: boolean },
+): void {
+  const forbiddenTexts = [...forbiddenSubstrings, ...forbiddenNodeIds];
+  for (const token of forbiddenTexts) {
+    assert.ok(
+      !res.promptText.includes(token),
+      `promptText must not leak '${token}'`,
+    );
+    assert.equal(
+      res.messages.some((m) => m.content.includes(token)),
+      false,
+      `messages must not leak '${token}'`,
+    );
+    assert.equal(
+      res.agentLoopMessages.some((m) => m.parts.some((p) => p.text.includes(token))),
+      false,
+      `agentLoopMessages must not leak '${token}'`,
+    );
+    assert.equal(
+      res.conflicts.some(
+        (c) =>
+          c.sourceNodeId.includes(token) ||
+          c.targetNodeId.includes(token) ||
+          c.sourceExcerpt.includes(token) ||
+          c.targetExcerpt.includes(token),
+      ),
+      false,
+      `conflicts must not leak '${token}'`,
+    );
+  }
+  for (const id of forbiddenNodeIds) {
+    assert.equal(
+      res.zone1Nodes.some((n) => n.id === id),
+      false,
+      `zone1Nodes must not contain '${id}'`,
+    );
+    assert.equal(
+      res.zone2Nodes.some((n) => n.id === id),
+      false,
+      `zone2Nodes must not contain '${id}'`,
+    );
+    assert.equal(
+      res.agentLoopMessages.some((m) => m.id === id),
+      false,
+      `agentLoopMessages must not contain id '${id}'`,
+    );
+    assert.equal(
+      res.conflicts.some((c) => c.sourceNodeId === id || c.targetNodeId === id),
+      false,
+      `conflicts must not reference '${id}'`,
+    );
+    if (!options?.allowExcludedIds) {
+      assert.equal(
+        res.excludedNodes.some((e) => e.id === id || e.supersededBy === id),
+        false,
+        `excludedNodes must not leak hidden node id '${id}'`,
+      );
+    }
+  }
 }
 
 describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation", () => {
@@ -998,5 +1104,1028 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
     });
     assert.equal(histAfterLive.kvCache.prefixCachedTokens, 0);
     store.close();
+  });
+
+  it("10. enforces personal:private default-deny redline, strictCodingAgentMode / CG_STRICT_CODING_AGENT_MODE=1, and denyScopes hard-blocks", () => {
+    const restoreEnv = saveAndClearAclEnv();
+    const stores: GraphStore[] = [];
+
+    const populatePrivateGraph = (store: GraphStore): string => {
+      const g = store.createGraph({ name: "private-redline-acl" });
+      store.addNode(g.id, {
+        id: "pub_z1",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        content: "PUB_Z1_RULE: preserve deterministic audit logs.",
+        aclScopes: [],
+      });
+      store.addNode(g.id, {
+        id: "coding_fact",
+        kind: "fact",
+        content: "CODING_REPO_FACT: compiler runs in strict TypeScript mode.",
+        aclScopes: ["coding:repo"],
+      });
+      store.addNode(g.id, {
+        id: "personal_notes",
+        kind: "fact",
+        content: "PERSONAL_NOTES_FACT: reading notes on distributed consensus.",
+        aclScopes: ["personal:notes"],
+      });
+      store.addNode(g.id, {
+        id: "priv_z1",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        content: "PRIV_Z1_SECRET: private medical policy identifier 88421.",
+        aclScopes: ["personal:private"],
+      });
+      store.addNode(g.id, {
+        id: "priv_fact",
+        kind: "fact",
+        content: "PRIV_FACT_SECRET: private bank vault reference 7731.",
+        aclScopes: ["personal:private"],
+      });
+      store.addNode(g.id, {
+        id: "mixed_priv",
+        kind: "fact",
+        content: "MIXED_PRIV_SECRET: personal diary tagged with coding:repo.",
+        aclScopes: ["coding:repo", "personal:private"],
+      });
+      return g.id;
+    };
+
+    const privateTokens = ["PRIV_Z1_SECRET", "PRIV_FACT_SECRET", "MIXED_PRIV_SECRET"];
+    const privateIds = ["priv_z1", "priv_fact", "mixed_priv"];
+
+    try {
+      const store = new GraphStore(":memory:");
+      stores.push(store);
+      const graphId = populatePrivateGraph(store);
+
+      // 10a. Omitted viewerScopes hides all 3 personal:private nodes in both XML and compact_markdown
+      for (const format of ["both", "compact_markdown"] as const) {
+        const res = compileContext(store, {
+          graphId,
+          format,
+          maxOutputChars: 1200,
+          recordCacheState: false,
+        });
+        assert.equal(res.diagnostics.totalGraphNodes, 6);
+        assert.equal(res.diagnostics.activeCandidates, 3);
+        assert.equal(res.diagnostics.aclFilteredCount, 3);
+        assert.equal(res.diagnostics.temporalFilteredCount, 0);
+        assert.equal(res.diagnostics.supersededOccluded, 0);
+        assert.equal(res.diagnostics.retractedPruned, 0);
+        assertPartitionInvariant(res);
+        assert.deepEqual(compiledNodeIds(res), ["coding_fact", "personal_notes", "pub_z1"]);
+        assert.ok(res.promptText.includes("PUB_Z1_RULE"));
+        assert.ok(res.promptText.includes("CODING_REPO_FACT"));
+        assert.ok(res.promptText.includes("PERSONAL_NOTES_FACT"));
+        assertNoLeakage(res, privateTokens, privateIds);
+      }
+
+      // 10b. Exact scope ["coding:repo"] sees pub_z1 + coding_fact; hides personal_notes + all 3 private nodes (including mixed_priv)
+      const codingExact = compileContext(store, {
+        graphId,
+        viewerScopes: ["coding:repo"],
+        recordCacheState: false,
+      });
+      assert.equal(codingExact.diagnostics.activeCandidates, 2);
+      assert.equal(codingExact.diagnostics.aclFilteredCount, 4);
+      assertPartitionInvariant(codingExact);
+      assert.deepEqual(compiledNodeIds(codingExact), ["coding_fact", "pub_z1"]);
+      assert.ok(codingExact.promptText.includes("PUB_Z1_RULE"));
+      assert.ok(codingExact.promptText.includes("CODING_REPO_FACT"));
+      assertNoLeakage(
+        codingExact,
+        ["PERSONAL_NOTES_FACT", ...privateTokens],
+        ["personal_notes", ...privateIds],
+      );
+
+      // 10c. Prefix wildcard ["coding:*"] sees pub_z1 + coding_fact; hides personal_notes + all 3 private nodes
+      const codingWild = compileContext(store, {
+        graphId,
+        viewerScopes: ["coding:*"],
+        recordCacheState: false,
+      });
+      assert.equal(codingWild.diagnostics.activeCandidates, 2);
+      assert.equal(codingWild.diagnostics.aclFilteredCount, 4);
+      assertPartitionInvariant(codingWild);
+      assert.deepEqual(compiledNodeIds(codingWild), ["coding_fact", "pub_z1"]);
+      assertNoLeakage(
+        codingWild,
+        ["PERSONAL_NOTES_FACT", ...privateTokens],
+        ["personal_notes", ...privateIds],
+      );
+
+      // 10d. Prefix wildcard ["personal:*"] sees pub_z1 + personal_notes; NEVER unlocks personal:private
+      const personalWild = compileContext(store, {
+        graphId,
+        viewerScopes: ["personal:*"],
+        recordCacheState: false,
+      });
+      assert.equal(personalWild.diagnostics.activeCandidates, 2);
+      assert.equal(personalWild.diagnostics.aclFilteredCount, 4);
+      assertPartitionInvariant(personalWild);
+      assert.deepEqual(compiledNodeIds(personalWild), ["personal_notes", "pub_z1"]);
+      assert.ok(personalWild.promptText.includes("PUB_Z1_RULE"));
+      assert.ok(personalWild.promptText.includes("PERSONAL_NOTES_FACT"));
+      assertNoLeakage(
+        personalWild,
+        ["CODING_REPO_FACT", ...privateTokens],
+        ["coding_fact", ...privateIds],
+      );
+
+      // 10e. Explicit ["personal:private"] unlocks pub_z1 + all 3 personal:private nodes; hides coding_fact & personal_notes
+      const privateExplicit = compileContext(store, {
+        graphId,
+        viewerScopes: ["personal:private"],
+        recordCacheState: false,
+      });
+      assert.equal(privateExplicit.diagnostics.activeCandidates, 4);
+      assert.equal(privateExplicit.diagnostics.aclFilteredCount, 2);
+      assertPartitionInvariant(privateExplicit);
+      assert.deepEqual(compiledNodeIds(privateExplicit), [
+        "mixed_priv",
+        "priv_fact",
+        "priv_z1",
+        "pub_z1",
+      ]);
+      assert.ok(privateExplicit.promptText.includes("PUB_Z1_RULE"));
+      assert.ok(privateExplicit.promptText.includes("PRIV_Z1_SECRET"));
+      assert.ok(privateExplicit.promptText.includes("PRIV_FACT_SECRET"));
+      assert.ok(privateExplicit.promptText.includes("MIXED_PRIV_SECRET"));
+      assertNoLeakage(
+        privateExplicit,
+        ["CODING_REPO_FACT", "PERSONAL_NOTES_FACT"],
+        ["coding_fact", "personal_notes"],
+      );
+
+      // 10f. Global wildcard ["*"] sees all 6 nodes when strictCodingAgentMode is off
+      const starView = compileContext(store, {
+        graphId,
+        viewerScopes: ["*"],
+        recordCacheState: false,
+      });
+      assert.equal(starView.diagnostics.activeCandidates, 6);
+      assert.equal(starView.diagnostics.aclFilteredCount, 0);
+      assertPartitionInvariant(starView);
+      assert.deepEqual(compiledNodeIds(starView), [
+        "coding_fact",
+        "mixed_priv",
+        "personal_notes",
+        "priv_fact",
+        "priv_z1",
+        "pub_z1",
+      ]);
+
+      // 10g. Constructor strictCodingAgentMode: true hard-blocks personal:private even for ["*"], ["personal:private"], and omitted viewerScopes
+      const strictStore = new GraphStore(":memory:", {
+        aclPolicy: { strictCodingAgentMode: true },
+      });
+      stores.push(strictStore);
+      const strictGraphId = populatePrivateGraph(strictStore);
+
+      for (const format of ["both", "compact_markdown"] as const) {
+        for (const viewerScopes of [["*"], undefined] as const) {
+          const res = compileContext(strictStore, {
+            graphId: strictGraphId,
+            format,
+            maxOutputChars: 1200,
+            viewerScopes: viewerScopes ? [...viewerScopes] : undefined,
+            recordCacheState: false,
+          });
+          assert.equal(res.diagnostics.activeCandidates, 3);
+          assert.equal(res.diagnostics.aclFilteredCount, 3);
+          assertPartitionInvariant(res);
+          assert.deepEqual(compiledNodeIds(res), ["coding_fact", "personal_notes", "pub_z1"]);
+          assertNoLeakage(res, privateTokens, privateIds);
+        }
+      }
+
+      const strictPrivateGrant = compileContext(strictStore, {
+        graphId: strictGraphId,
+        viewerScopes: ["personal:private"],
+        recordCacheState: false,
+      });
+      assert.equal(strictPrivateGrant.diagnostics.activeCandidates, 1);
+      assert.equal(strictPrivateGrant.diagnostics.aclFilteredCount, 5);
+      assertPartitionInvariant(strictPrivateGrant);
+      assert.deepEqual(compiledNodeIds(strictPrivateGrant), ["pub_z1"]);
+      assertNoLeakage(
+        strictPrivateGrant,
+        ["CODING_REPO_FACT", "PERSONAL_NOTES_FACT", ...privateTokens],
+        ["coding_fact", "personal_notes", ...privateIds],
+      );
+
+      // 10h. Dynamic process.env.CG_STRICT_CODING_AGENT_MODE="1" hard-blocks on default GraphStore; resetting restores access
+      const envStore = new GraphStore(":memory:");
+      stores.push(envStore);
+      const envGraphId = populatePrivateGraph(envStore);
+
+      process.env.CG_STRICT_CODING_AGENT_MODE = "1";
+      for (const format of ["both", "compact_markdown"] as const) {
+        for (const viewerScopes of [["*"], undefined] as const) {
+          const res = compileContext(envStore, {
+            graphId: envGraphId,
+            format,
+            maxOutputChars: 1200,
+            viewerScopes: viewerScopes ? [...viewerScopes] : undefined,
+            recordCacheState: false,
+          });
+          assert.equal(res.diagnostics.activeCandidates, 3);
+          assert.equal(res.diagnostics.aclFilteredCount, 3);
+          assertPartitionInvariant(res);
+          assert.deepEqual(compiledNodeIds(res), ["coding_fact", "personal_notes", "pub_z1"]);
+          assertNoLeakage(res, privateTokens, privateIds);
+        }
+      }
+      const envStrictPrivate = compileContext(envStore, {
+        graphId: envGraphId,
+        viewerScopes: ["personal:private"],
+        recordCacheState: false,
+      });
+      assert.equal(envStrictPrivate.diagnostics.activeCandidates, 1);
+      assert.equal(envStrictPrivate.diagnostics.aclFilteredCount, 5);
+      assertPartitionInvariant(envStrictPrivate);
+      assert.deepEqual(compiledNodeIds(envStrictPrivate), ["pub_z1"]);
+      assertNoLeakage(
+        envStrictPrivate,
+        ["CODING_REPO_FACT", "PERSONAL_NOTES_FACT", ...privateTokens],
+        ["coding_fact", "personal_notes", ...privateIds],
+      );
+
+      delete process.env.CG_STRICT_CODING_AGENT_MODE;
+      const envRestoredPrivate = compileContext(envStore, {
+        graphId: envGraphId,
+        viewerScopes: ["personal:private"],
+        recordCacheState: false,
+      });
+      assert.equal(envRestoredPrivate.diagnostics.activeCandidates, 4);
+      assert.equal(envRestoredPrivate.diagnostics.aclFilteredCount, 2);
+      assertPartitionInvariant(envRestoredPrivate);
+      assert.deepEqual(compiledNodeIds(envRestoredPrivate), [
+        "mixed_priv",
+        "priv_fact",
+        "priv_z1",
+        "pub_z1",
+      ]);
+
+      const envRestoredStar = compileContext(envStore, {
+        graphId: envGraphId,
+        viewerScopes: ["*"],
+        recordCacheState: false,
+      });
+      assert.equal(envRestoredStar.diagnostics.activeCandidates, 6);
+      assert.equal(envRestoredStar.diagnostics.aclFilteredCount, 0);
+      assertPartitionInvariant(envRestoredStar);
+
+      // 10i. Custom denyScopes: ["ops:*"] hard-blocks ops:fleet for ["*"], ["ops:fleet"], and omitted viewerScopes
+      const denyStore = new GraphStore(":memory:", {
+        aclPolicy: { denyScopes: ["ops:*"] },
+      });
+      stores.push(denyStore);
+      const denyGraph = denyStore.createGraph({ name: "deny-ops-wildcard" });
+      denyStore.addNode(denyGraph.id, {
+        id: "pub_note",
+        kind: "fact",
+        content: "PUB_DENY_TEST: public baseline note.",
+        aclScopes: [],
+      });
+      denyStore.addNode(denyGraph.id, {
+        id: "coding_note",
+        kind: "fact",
+        content: "CODING_DENY_TEST: allowed repository note.",
+        aclScopes: ["coding:repo"],
+      });
+      denyStore.addNode(denyGraph.id, {
+        id: "ops_fleet_node",
+        kind: "fact",
+        content: "OPS_FLEET_DENIED_SECRET: fleet SSH bastion topology.",
+        aclScopes: ["ops:fleet"],
+      });
+
+      for (const viewerScopes of [["*"], undefined] as const) {
+        const res = compileContext(denyStore, {
+          graphId: denyGraph.id,
+          viewerScopes: viewerScopes ? [...viewerScopes] : undefined,
+          recordCacheState: false,
+        });
+        assert.equal(res.diagnostics.totalGraphNodes, 3);
+        assert.equal(res.diagnostics.activeCandidates, 2);
+        assert.equal(res.diagnostics.aclFilteredCount, 1);
+        assertPartitionInvariant(res);
+        assert.deepEqual(compiledNodeIds(res), ["coding_note", "pub_note"]);
+        assert.ok(res.promptText.includes("PUB_DENY_TEST"));
+        assert.ok(res.promptText.includes("CODING_DENY_TEST"));
+        assertNoLeakage(res, ["OPS_FLEET_DENIED_SECRET"], ["ops_fleet_node"]);
+      }
+
+      const denyExactOps = compileContext(denyStore, {
+        graphId: denyGraph.id,
+        viewerScopes: ["ops:fleet"],
+        recordCacheState: false,
+      });
+      assert.equal(denyExactOps.diagnostics.totalGraphNodes, 3);
+      assert.equal(denyExactOps.diagnostics.activeCandidates, 1);
+      assert.equal(denyExactOps.diagnostics.aclFilteredCount, 2);
+      assertPartitionInvariant(denyExactOps);
+      assert.deepEqual(compiledNodeIds(denyExactOps), ["pub_note"]);
+      assertNoLeakage(
+        denyExactOps,
+        ["CODING_DENY_TEST", "OPS_FLEET_DENIED_SECRET"],
+        ["coding_note", "ops_fleet_node"],
+      );
+    } finally {
+      for (const s of stores) s.close();
+      restoreEnv();
+    }
+  });
+
+  it("11. matches coding:* prefix wildcards to coding:context-graph without leaking ops:fleet or personal:private", () => {
+    const restoreEnv = saveAndClearAclEnv();
+    const stores: GraphStore[] = [];
+
+    const buildVisibleGraph = (store: GraphStore): string => {
+      const g = store.createGraph({
+        id: "g_coding_wildcard_equiv",
+        name: "coding-wildcard-equivalence",
+      });
+      store.addNode(g.id, {
+        id: "pub_rule",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        turn: 1,
+        salience: 0.95,
+        content: "PUB_RULE: keep compiler output deterministic across turns.",
+        aclScopes: [],
+      });
+      store.addNode(g.id, {
+        id: "cg_fact",
+        kind: "fact",
+        turn: 1,
+        salience: 0.8,
+        content: "CG_FACT: context-graph enforces pre-PPR scope filtering.",
+        aclScopes: ["coding:context-graph"],
+      });
+      store.addNode(g.id, {
+        id: "app_fact",
+        kind: "fact",
+        turn: 1,
+        salience: 0.75,
+        content: "APP_FACT: app client renders compiled Zone 1 and Zone 2 blocks.",
+        aclScopes: ["coding:app"],
+      });
+      return g.id;
+    };
+
+    try {
+      const storeWithHidden = new GraphStore(":memory:");
+      const storeClean = new GraphStore(":memory:");
+      stores.push(storeWithHidden, storeClean);
+      const gHidden = buildVisibleGraph(storeWithHidden);
+      const gClean = buildVisibleGraph(storeClean);
+
+      storeWithHidden.addNode(gHidden, {
+        id: "coding_bare",
+        kind: "fact",
+        turn: 2,
+        salience: 0.9,
+        content: "CODING_BARE_HIDDEN: bare coding tag must not match coding:*.",
+        aclScopes: ["coding"],
+      });
+      storeWithHidden.addNode(gHidden, {
+        id: "ops_fact",
+        kind: "fact",
+        turn: 2,
+        salience: 0.95,
+        content: "OPS_FLEET_HIDDEN: production fleet failover procedure.",
+        aclScopes: ["ops:fleet"],
+        conflictsWith: ["cg_fact"],
+        dependsOn: ["app_fact"],
+      });
+      storeWithHidden.addNode(gHidden, {
+        id: "priv_fact",
+        kind: "fact",
+        turn: 99,
+        salience: 1.0,
+        content: "PRIV_FAILURE_HIDDEN: private crash dump with personal context.",
+        aclScopes: ["personal:private"],
+        metadata: { unresolvedFailure: true },
+      });
+      storeWithHidden.addNode(gHidden, {
+        id: "mixed_priv",
+        kind: "fact",
+        turn: 2,
+        salience: 0.9,
+        content: "MIXED_PRIV_HIDDEN: context-graph note marked personal:private.",
+        aclScopes: ["coding:context-graph", "personal:private"],
+      });
+
+      const forbiddenTokens = [
+        "CODING_BARE_HIDDEN",
+        "OPS_FLEET_HIDDEN",
+        "PRIV_FAILURE_HIDDEN",
+        "MIXED_PRIV_HIDDEN",
+        "CONFLICT ALERT",
+      ];
+      const forbiddenIds = ["coding_bare", "ops_fact", "priv_fact", "mixed_priv"];
+
+      for (const format of ["both", "compact_markdown"] as const) {
+        const res = compileContext(storeWithHidden, {
+          graphId: gHidden,
+          format,
+          focusQuery: "context-graph pre-PPR rules",
+          focusNodeIds: ["ops_fact", "priv_fact"],
+          viewerScopes: ["coding:*"],
+          maxTokens: 2000,
+          maxOutputChars: 1200,
+          recordCacheState: false,
+        });
+
+        assert.equal(res.diagnostics.totalGraphNodes, 7);
+        assert.equal(res.diagnostics.activeCandidates, 3);
+        assert.equal(res.diagnostics.aclFilteredCount, 4);
+        assert.equal(res.diagnostics.temporalFilteredCount, 0);
+        assert.equal(res.diagnostics.supersededOccluded, 0);
+        assert.equal(res.diagnostics.retractedPruned, 0);
+        assertPartitionInvariant(res);
+        assert.equal(res.conflicts.length, 0);
+        assert.deepEqual(
+          res.zone1Nodes.map((n) => n.id),
+          ["pub_rule"],
+        );
+        assert.deepEqual(
+          res.zone2Nodes.map((n) => n.id).sort(),
+          ["app_fact", "cg_fact"],
+        );
+        assert.ok(res.promptText.includes("PUB_RULE"));
+        assert.ok(res.promptText.includes("CG_FACT"));
+        assert.ok(res.promptText.includes("APP_FACT"));
+        assertNoLeakage(res, forbiddenTokens, forbiddenIds);
+      }
+
+      // Bit-for-bit pre-PPR equivalence against a clean twin graph containing only visible nodes
+      const equivOpts = {
+        focusQuery: "context-graph pre-PPR rules",
+        focusNodeIds: ["ops_fact", "priv_fact"],
+        viewerScopes: ["coding:*"],
+        maxTokens: 2000,
+        recordCacheState: false,
+      };
+      const rHidden = compileContext(storeWithHidden, { graphId: gHidden, ...equivOpts });
+      const rClean = compileContext(storeClean, { graphId: gClean, ...equivOpts });
+
+      assert.deepEqual(rHidden.zone1Nodes, rClean.zone1Nodes);
+      assert.deepEqual(rHidden.zone2Nodes, rClean.zone2Nodes);
+      assert.equal(rHidden.promptText, rClean.promptText);
+      assert.deepEqual(rHidden.messages, rClean.messages);
+      assert.deepEqual(rHidden.agentLoopMessages, rClean.agentLoopMessages);
+      assert.deepEqual(rHidden.excludedNodes, rClean.excludedNodes);
+      assert.deepEqual(rHidden.tokenIds, rClean.tokenIds);
+      assert.deepEqual(rHidden.conflicts, rClean.conflicts);
+      assert.deepEqual(rHidden.kvCache, rClean.kvCache);
+      assert.equal(rHidden.diagnostics.activeCandidates, rClean.diagnostics.activeCandidates);
+      assert.equal(rHidden.diagnostics.aclFilteredCount, 4);
+      assert.equal(rClean.diagnostics.aclFilteredCount, 0);
+    } finally {
+      for (const s of stores) s.close();
+      restoreEnv();
+    }
+  });
+
+  it("12. prevents Zone 1 frozenRender and KV-cache LCP cross-viewer leakage when personal:private exists while keeping clean-graph caching", () => {
+    const restoreEnv = saveAndClearAclEnv();
+    const stores: GraphStore[] = [];
+
+    try {
+      const store = new GraphStore(":memory:");
+      const cleanStore = new GraphStore(":memory:");
+      stores.push(store, cleanStore);
+      const g = store.createGraph({ name: "private-zone1-kv-isolation", defaultBudget: 1200 });
+      store.addNode(g.id, {
+        id: "z1_pub",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        content: "Z1_PUB_RULE: enforce strict request validation.",
+        aclScopes: [],
+      });
+      store.addNode(g.id, {
+        id: "z1_priv",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        content: `Z1_PRIV_SECRET: confidential personal directive ${"PAD ".repeat(140)}`,
+        aclScopes: ["personal:private"],
+      });
+      store.addNode(g.id, {
+        id: "z1_pub_frame",
+        kind: "task_frame",
+        tier: "stable_frame",
+        content:
+          "Z1_PUB_FRAME_FULL: complete operational checklist with preflight verification, canary checks, and rollback criteria.",
+        summary: "Z1_PUB_FRAME_SUMMARY",
+        aclScopes: [],
+      });
+      store.addNode(g.id, {
+        id: "z1_priv_v1",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        resourceKey: "rule:shared",
+        content: "Z1_PRIV_V1_SECRET: confidential pre-launch internal codename.",
+        aclScopes: ["personal:private"],
+      });
+      store.addNode(g.id, {
+        id: "z1_pub_v2",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        resourceKey: "rule:shared",
+        content: "Z1_PUB_V2_RULE: public general-availability policy.",
+        aclScopes: [],
+      });
+      store.addEdge(g.id, {
+        sourceId: "z1_pub_v2",
+        targetId: "z1_priv_v1",
+        kind: "supersedes",
+      });
+      assert.equal(store.getNodeRaw(g.id, "z1_priv_v1").status, "superseded");
+      assert.equal(store.getNodeRaw(g.id, "z1_priv_v1").supersededBy, "z1_pub_v2");
+
+      const allIds = ["z1_pub", "z1_priv", "z1_pub_frame", "z1_priv_v1", "z1_pub_v2"] as const;
+      const assertAllUnfrozen = () => {
+        for (const id of allIds) {
+          assert.equal(
+            store.getNodeRaw(g.id, id).frozenRender,
+            null,
+            `node '${id}' must remain unfrozen when graph contains personal:private nodes`,
+          );
+        }
+      };
+
+      // Compile #1 as viewerScopes: ["*"] (maxTokens: 400)
+      const cStar = compileContext(store, {
+        graphId: g.id,
+        viewerScopes: ["*"],
+        maxTokens: 400,
+      });
+      assert.deepEqual(
+        cStar.zone1Nodes.map((n) => n.id).sort(),
+        ["z1_priv", "z1_pub", "z1_pub_frame", "z1_pub_v2"],
+      );
+      assert.equal(cStar.diagnostics.aclFilteredCount, 0);
+      assert.equal(cStar.diagnostics.supersededOccluded, 1);
+      assertPartitionInvariant(cStar);
+      assert.ok(cStar.promptText.includes("Z1_PRIV_SECRET"));
+      assert.ok(cStar.promptText.includes("Z1_PUB_RULE"));
+      assert.ok(cStar.promptText.includes("Z1_PUB_V2_RULE"));
+      assert.notEqual(
+        cStar.zone1Nodes.find((n) => n.id === "z1_pub_frame")?.lod,
+        "full",
+        "z1_priv padding must pressure Zone 1 cap when visible to ['*']",
+      );
+      assertAllUnfrozen();
+      assert.deepEqual(store.getGraph(g.id).lastCompiledTokenIds, []);
+
+      // Compile #2 as viewerScopes: ["personal:private"] (maxTokens: 400)
+      const cPriv = compileContext(store, {
+        graphId: g.id,
+        viewerScopes: ["personal:private"],
+        maxTokens: 400,
+      });
+      assert.equal(cPriv.diagnostics.aclFilteredCount, 0);
+      assert.equal(cPriv.diagnostics.supersededOccluded, 1);
+      assertPartitionInvariant(cPriv);
+      assert.deepEqual(compiledNodeIds(cPriv), ["z1_priv", "z1_pub", "z1_pub_frame", "z1_pub_v2"]);
+      assert.ok(cPriv.promptText.includes("Z1_PRIV_SECRET"));
+      assert.equal(cPriv.kvCache.prefixCachedTokens, 0);
+      assert.deepEqual(store.getGraph(g.id).lastCompiledTokenIds, []);
+      assertAllUnfrozen();
+
+      // Compile #3 (omitted viewerScopes) & Compile #4 (viewerScopes: ["coding:context-graph"])
+      const cOmitted = compileContext(store, {
+        graphId: g.id,
+        maxTokens: 400,
+      });
+      const cCoding = compileContext(store, {
+        graphId: g.id,
+        viewerScopes: ["coding:context-graph"],
+        maxTokens: 400,
+      });
+
+      for (const res of [cOmitted, cCoding]) {
+        assert.equal(res.diagnostics.totalGraphNodes, 5);
+        assert.equal(res.diagnostics.activeCandidates, 3);
+        assert.equal(res.diagnostics.aclFilteredCount, 2);
+        assert.equal(res.diagnostics.supersededOccluded, 0);
+        assertPartitionInvariant(res);
+        assert.ok(res.promptText.includes("Z1_PUB_RULE"));
+        assert.ok(res.promptText.includes("Z1_PUB_FRAME_FULL"));
+        assert.ok(res.promptText.includes("Z1_PUB_V2_RULE"));
+        assertNoLeakage(
+          res,
+          ["Z1_PRIV_SECRET", "Z1_PRIV_V1_SECRET", "PAD ", "<revision "],
+          ["z1_priv", "z1_priv_v1"],
+        );
+        assert.equal(
+          res.zone1Nodes.find((n) => n.id === "z1_pub_frame")?.lod,
+          "full",
+          "hidden z1_priv must never cause a covert LOD downgrade on public z1_pub_frame",
+        );
+        assert.equal(
+          res.kvCache.prefixCachedTokens,
+          0,
+          "non-private viewer must never get a cross-viewer LCP cache oracle",
+        );
+      }
+      assert.deepEqual(store.getGraph(g.id).lastCompiledTokenIds, []);
+      assertAllUnfrozen();
+
+      // compact_markdown with ["*"] and omitted viewerScopes also keeps shared cache empty
+      const cmStar = compileContext(store, {
+        graphId: g.id,
+        viewerScopes: ["*"],
+        format: "compact_markdown",
+        maxOutputChars: 1200,
+      });
+      assert.equal(cmStar.kvCache.prefixCachedTokens, 0);
+      assert.deepEqual(store.getGraph(g.id).lastCompiledTokenIds, []);
+      assertAllUnfrozen();
+
+      const cmOmitted = compileContext(store, {
+        graphId: g.id,
+        format: "compact_markdown",
+        maxOutputChars: 1200,
+      });
+      assert.equal(cmOmitted.diagnostics.aclFilteredCount, 2);
+      assertPartitionInvariant(cmOmitted);
+      assertNoLeakage(
+        cmOmitted,
+        ["Z1_PRIV_SECRET", "Z1_PRIV_V1_SECRET"],
+        ["z1_priv", "z1_priv_v1"],
+      );
+      assert.equal(cmOmitted.kvCache.prefixCachedTokens, 0);
+      assert.deepEqual(store.getGraph(g.id).lastCompiledTokenIds, []);
+
+      // Explicit previousTokenIds still enables single-viewer prefix caching without mutating shared lastCompiledTokenIds
+      store.addNode(g.id, {
+        id: "z2_turn2_pub",
+        kind: "fact",
+        content: "Z2_TURN2_PUB: follow-up turn note.",
+        aclScopes: [],
+      });
+      const cOmittedWarm = compileContext(store, {
+        graphId: g.id,
+        maxTokens: 400,
+        previousTokenIds: cOmitted.tokenIds,
+      });
+      assert.ok(
+        cOmittedWarm.kvCache.prefixCachedTokens >= cOmitted.kvCache.zone1Tokens - 2 &&
+          cOmittedWarm.kvCache.prefixCachedTokens > 0,
+        "explicit previousTokenIds must still yield warm Zone 1 prefix cache hits",
+      );
+      assert.deepEqual(store.getGraph(g.id).lastCompiledTokenIds, []);
+      assertAllUnfrozen();
+
+      // Contrast check: a graph with NO personal:private nodes keeps full Zone 1 freeze & warm KV-cache behavior
+      const gClean = cleanStore.createGraph({ name: "clean-no-private-kv", defaultBudget: 1200 });
+      cleanStore.addNode(gClean.id, {
+        id: "z1_pub",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        content: "CLEAN_Z1_RULE: preserve stable KV-cache prefix.",
+        aclScopes: [],
+      });
+      cleanStore.addNode(gClean.id, {
+        id: "ordinary_fact",
+        kind: "fact",
+        content: "CLEAN_ORDINARY_FACT: regular coding context node.",
+        aclScopes: ["coding:repo"],
+      });
+
+      const clean1 = compileContext(cleanStore, { graphId: gClean.id, maxTokens: 1200 });
+      assert.ok(cleanStore.getNodeRaw(gClean.id, "z1_pub").frozenRender?.includes("CLEAN_Z1_RULE"));
+      assert.ok(cleanStore.getGraph(gClean.id).lastCompiledTokenIds.length > 0);
+
+      const clean2 = compileContext(cleanStore, { graphId: gClean.id, maxTokens: 1200 });
+      assert.equal(clean2.kvCache.prefixCachedTokens, clean1.kvCache.totalTokens);
+      assert.equal(clean2.kvCache.prefixHitRate, 1);
+    } finally {
+      for (const s of stores) s.close();
+      restoreEnv();
+    }
+  });
+
+  it("13. filters live TTL-expired nodes in both formats, evicts expired frozen Zone 1 nodes while preserving superseded spine, and validates asOfValidTime TTL boundaries", async () => {
+    const restoreEnv = saveAndClearAclEnv();
+    const stores: GraphStore[] = [];
+
+    try {
+      const store = new GraphStore(":memory:");
+      stores.push(store);
+      // 13a. Live TTL expiration across "both" and "compact_markdown" formats + exact partition invariant
+      const gLive = store.createGraph({ name: "live-ttl-filtering", defaultBudget: 2000 });
+      store.addNode(gLive.id, {
+        id: "active_perm",
+        kind: "fact",
+        content: "ACTIVE_PERM_FACT: permanent architecture baseline.",
+      });
+      store.addNode(gLive.id, {
+        id: "active_future_ttl",
+        kind: "fact",
+        ttlDays: 1,
+        content: "ACTIVE_FUTURE_TTL_FACT: valid for one full day.",
+      });
+      store.addNode(gLive.id, {
+        id: "expired_past_ttl",
+        kind: "fact",
+        validFrom: "2024-01-01T00:00:00.000Z",
+        ttlSeconds: 60,
+        conflictsWith: ["active_perm"],
+        content: "EXPIRED_PAST_TTL_FACT: stale historical announcement.",
+      });
+      store.addEdge(gLive.id, {
+        sourceId: "active_perm",
+        targetId: "expired_past_ttl",
+        kind: "depends_on",
+      });
+      const realtimeTtlNode = store.addNode(gLive.id, {
+        id: "expired_realtime_ttl",
+        kind: "fact",
+        ttlSeconds: 0.05,
+        conflictsWith: ["active_future_ttl"],
+        content: "EXPIRED_REALTIME_TTL_FACT: short-lived lease token.",
+      });
+      store.addNode(gLive.id, {
+        id: "expired_private_ttl",
+        kind: "fact",
+        aclScopes: ["personal:private"],
+        validFrom: "2024-01-01T00:00:00.000Z",
+        ttlSeconds: 60,
+        content: "EXPIRED_PRIVATE_TTL_SECRET: expired private note.",
+      });
+      store.addNode(gLive.id, {
+        id: "sup_v1",
+        kind: "fact",
+        resourceKey: "cfg:ttl-sup",
+        content: "SUP_V1_FACT: previous config revision.",
+      });
+      store.addNode(gLive.id, {
+        id: "sup_v2",
+        kind: "fact",
+        resourceKey: "cfg:ttl-sup",
+        content: "SUP_V2_FACT: current config revision.",
+      });
+      store.addNode(gLive.id, {
+        id: "retracted_node",
+        kind: "fact",
+        content: "RETRACTED_FACT: withdrawn claim.",
+      });
+      store.updateNode(gLive.id, "retracted_node", { status: "retracted" });
+      assert.ok(store.getNodeRaw(gLive.id, "sup_v1").validTo !== null);
+      assert.ok(store.getNodeRaw(gLive.id, "retracted_node").validTo !== null);
+
+      await sleep(Math.max(40, Date.parse(realtimeTtlNode.validTo!) - Date.now() + 25));
+
+      for (const format of ["both", "compact_markdown"] as const) {
+        const res = compileContext(store, {
+          graphId: gLive.id,
+          format,
+          focusNodeIds: ["expired_past_ttl", "expired_realtime_ttl"],
+          maxOutputChars: 1200,
+        });
+        assert.equal(res.diagnostics.totalGraphNodes, 8);
+        assert.equal(res.diagnostics.activeCandidates, 3);
+        assert.equal(res.diagnostics.aclFilteredCount, 1);
+        assert.equal(res.diagnostics.temporalFilteredCount, 2);
+        assert.equal(res.diagnostics.supersededOccluded, 1);
+        assert.equal(res.diagnostics.retractedPruned, 1);
+        assert.equal(res.conflicts.length, 0);
+        assertPartitionInvariant(res);
+
+        assert.deepEqual(compiledNodeIds(res), [
+          "active_future_ttl",
+          "active_perm",
+          "sup_v2",
+        ]);
+        assert.ok(res.promptText.includes("ACTIVE_PERM_FACT"));
+        assert.ok(res.promptText.includes("ACTIVE_FUTURE_TTL_FACT"));
+        assert.ok(res.promptText.includes("SUP_V2_FACT"));
+
+        assertNoLeakage(
+          res,
+          ["EXPIRED_PAST_TTL_FACT", "EXPIRED_REALTIME_TTL_FACT", "CONFLICT ALERT"],
+          ["expired_past_ttl", "expired_realtime_ttl"],
+          { allowExcludedIds: true },
+        );
+        assert.ok(
+          res.excludedNodes.some(
+            (e) => e.id === "expired_past_ttl" && e.reason === "out_of_temporal_window",
+          ),
+        );
+        assert.ok(
+          res.excludedNodes.some(
+            (e) => e.id === "expired_realtime_ttl" && e.reason === "out_of_temporal_window",
+          ),
+        );
+
+        // expired_private_ttl is filtered by ACL only and never leaks into excludedNodes
+        assertNoLeakage(res, ["EXPIRED_PRIVATE_TTL_SECRET"], ["expired_private_ttl"]);
+
+        assert.ok(
+          res.excludedNodes.some(
+            (e) => e.id === "sup_v1" && e.reason === "superseded" && e.supersededBy === "sup_v2",
+          ),
+        );
+        assert.ok(
+          res.excludedNodes.some((e) => e.id === "retracted_node" && e.reason === "retracted"),
+        );
+      }
+
+      // With viewerScopes: ["*"], expired_private_ttl becomes ACL-visible and shifts to temporalFilteredCount
+      const liveStar = compileContext(store, {
+        graphId: gLive.id,
+        viewerScopes: ["*"],
+      });
+      assert.equal(liveStar.diagnostics.aclFilteredCount, 0);
+      assert.equal(liveStar.diagnostics.temporalFilteredCount, 3);
+      assert.equal(liveStar.diagnostics.activeCandidates, 3);
+      assertPartitionInvariant(liveStar);
+      assert.ok(
+        liveStar.excludedNodes.some(
+          (e) => e.id === "expired_private_ttl" && e.reason === "out_of_temporal_window",
+        ),
+      );
+      assertNoLeakage(liveStar, ["EXPIRED_PRIVATE_TTL_SECRET"], ["expired_private_ttl"], {
+        allowExcludedIds: true,
+      });
+
+      // 13b. Live TTL expiration evicts expired frozen Zone 1 node while preserving superseded frozen Zone 1 spine
+      const gZ1 = store.createGraph({ name: "zone1-ttl-vs-superseded", defaultBudget: 1200 });
+      store.addNode(gZ1.id, {
+        id: "z1_keep",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        content: "Z1_KEEP_RULE: enforce schema checks on all writes.",
+      });
+      store.addNode(gZ1.id, {
+        id: "z1_rev_v1",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        resourceKey: "policy:z1rev",
+        content: "Z1_REV_V1_RULE: initial rate limit 100 rps.",
+      });
+      const z1Ttl = store.addNode(gZ1.id, {
+        id: "z1_ttl",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        ttlSeconds: 0.25,
+        content: "Z1_TTL_RULE: temporary maintenance banner.",
+      });
+
+      const live1 = compileContext(store, { graphId: gZ1.id, maxTokens: 1200 });
+      assert.ok(live1.zone1Nodes.some((n) => n.id === "z1_ttl"));
+      assert.ok(live1.promptText.includes("Z1_TTL_RULE"));
+      assert.ok(store.getNode(gZ1.id, "z1_ttl").frozenRender !== null);
+      assert.ok(store.getNode(gZ1.id, "z1_rev_v1").frozenRender !== null);
+
+      store.addNode(gZ1.id, {
+        id: "z1_rev_v2",
+        kind: "constraint",
+        tier: "pinned_prefix",
+        resourceKey: "policy:z1rev",
+        content: "Z1_REV_V2_RULE: updated rate limit 250 rps.",
+      });
+
+      await sleep(Math.max(40, Date.parse(z1Ttl.validTo!) - Date.now() + 25));
+
+      const live2 = compileContext(store, { graphId: gZ1.id, maxTokens: 1200 });
+      assertNoLeakage(live2, ["Z1_TTL_RULE"], ["z1_ttl"], { allowExcludedIds: true });
+      assert.ok(
+        live2.excludedNodes.some(
+          (e) => e.id === "z1_ttl" && e.reason === "out_of_temporal_window",
+        ),
+      );
+      assert.equal(live2.diagnostics.temporalFilteredCount, 1);
+
+      const z1Prefix = zone1Section(live2.promptText);
+      assert.ok(z1Prefix.includes("Z1_KEEP_RULE"));
+      assert.ok(
+        z1Prefix.includes("Z1_REV_V1_RULE"),
+        "superseded frozen Zone 1 spine must remain intact for KV-cache stability",
+      );
+      assert.ok(!z1Prefix.includes("Z1_TTL_RULE"));
+      assert.ok(live2.promptText.includes('<revision of="z1_rev_v1" v="2">'));
+      assert.ok(live2.promptText.includes("Z1_REV_V2_RULE"));
+      assert.deepEqual(
+        live2.zone1Nodes.map((n) => n.id),
+        ["z1_keep", "z1_rev_v2"],
+      );
+      assert.ok(
+        live2.excludedNodes.some(
+          (e) => e.id === "z1_rev_v1" && e.reason === "superseded" && e.supersededBy === "z1_rev_v2",
+        ),
+      );
+      assert.equal(live2.diagnostics.totalGraphNodes, 4);
+      assert.equal(live2.diagnostics.activeCandidates, 2);
+      assert.equal(live2.diagnostics.aclFilteredCount, 0);
+      assert.equal(live2.diagnostics.supersededOccluded, 1);
+      assert.equal(live2.diagnostics.retractedPruned, 0);
+      assertPartitionInvariant(live2);
+
+      // 13c. asOfValidTime boundary checks before, at, and after computed validTo (ttlSeconds & ttlDays)
+      const gBoundary = store.createGraph({ name: "ttl-valid-time-boundaries", defaultBudget: 1200 });
+      const ttlSecNode = store.addNode(gBoundary.id, {
+        id: "ttl_sec_node",
+        kind: "fact",
+        validFrom: "2024-05-01T00:00:00.000Z",
+        ttlSeconds: 90,
+        content: "TTL_SEC_FACT: valid for 90 seconds.",
+      });
+      const ttlDayNode = store.addNode(gBoundary.id, {
+        id: "ttl_day_node",
+        kind: "fact",
+        validFrom: "2024-05-01T00:00:00.000Z",
+        ttlDays: 2,
+        content: "TTL_DAY_FACT: valid for 2 days.",
+      });
+
+      assert.equal(ttlSecNode.validTo, "2024-05-01T00:01:30.000Z");
+      assert.equal(ttlDayNode.validTo, "2024-05-03T00:00:00.000Z");
+
+      for (const format of ["both", "compact_markdown"] as const) {
+        const beforeSecEnd = compileContext(store, {
+          graphId: gBoundary.id,
+          format,
+          maxOutputChars: 1200,
+          asOfValidTime: "2024-05-01T00:01:29.999Z",
+        });
+        assert.equal(beforeSecEnd.diagnostics.activeCandidates, 2);
+        assert.equal(beforeSecEnd.diagnostics.temporalFilteredCount, 0);
+        assertPartitionInvariant(beforeSecEnd);
+        assert.deepEqual(compiledNodeIds(beforeSecEnd), ["ttl_day_node", "ttl_sec_node"]);
+        assert.ok(beforeSecEnd.promptText.includes("TTL_SEC_FACT"));
+        assert.ok(beforeSecEnd.promptText.includes("TTL_DAY_FACT"));
+
+        for (const ts of [
+          "2024-05-01T00:01:30.000Z",
+          "2024-05-01T00:01:30.001Z",
+          "2024-05-02T23:59:59.999Z",
+        ]) {
+          const res = compileContext(store, {
+            graphId: gBoundary.id,
+            format,
+            maxOutputChars: 1200,
+            asOfValidTime: ts,
+          });
+          assert.equal(res.diagnostics.activeCandidates, 1);
+          assert.equal(res.diagnostics.temporalFilteredCount, 1);
+          assertPartitionInvariant(res);
+          assert.deepEqual(compiledNodeIds(res), ["ttl_day_node"]);
+          assert.ok(res.promptText.includes("TTL_DAY_FACT"));
+          assertNoLeakage(res, ["TTL_SEC_FACT"], ["ttl_sec_node"], { allowExcludedIds: true });
+          assert.ok(
+            res.excludedNodes.some(
+              (e) => e.id === "ttl_sec_node" && e.reason === "out_of_temporal_window",
+            ),
+          );
+        }
+
+        const atDayEndUtc = compileContext(store, {
+          graphId: gBoundary.id,
+          format,
+          maxOutputChars: 1200,
+          asOfValidTime: "2024-05-03T00:00:00.000Z",
+        });
+        const atDayEndTz = compileContext(store, {
+          graphId: gBoundary.id,
+          format,
+          maxOutputChars: 1200,
+          asOfValidTime: "2024-05-03T08:00:00+08:00",
+        });
+        for (const res of [atDayEndUtc, atDayEndTz]) {
+          assert.equal(res.diagnostics.activeCandidates, 0);
+          assert.equal(res.diagnostics.temporalFilteredCount, 2);
+          assertPartitionInvariant(res);
+          assertNoLeakage(
+            res,
+            ["TTL_SEC_FACT", "TTL_DAY_FACT"],
+            ["ttl_sec_node", "ttl_day_node"],
+            { allowExcludedIds: true },
+          );
+          assert.ok(
+            res.excludedNodes.some(
+              (e) => e.id === "ttl_sec_node" && e.reason === "out_of_temporal_window",
+            ),
+          );
+          assert.ok(
+            res.excludedNodes.some(
+              (e) => e.id === "ttl_day_node" && e.reason === "out_of_temporal_window",
+            ),
+          );
+        }
+        assert.equal(atDayEndUtc.promptText, atDayEndTz.promptText);
+      }
+    } finally {
+      for (const s of stores) s.close();
+      restoreEnv();
+    }
   });
 });
