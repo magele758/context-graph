@@ -294,6 +294,22 @@ function parseViewerScopesQuery(params: URLSearchParams): string[] | undefined {
   return scopes;
 }
 
+function requireVisibleNode(
+  store: GraphStore,
+  graphId: string,
+  nodeId: string,
+  viewerScopes: string[] | undefined,
+): GraphNode {
+  const node = store.getNode(graphId, nodeId, { viewerScopes });
+  if (
+    node.id !== nodeId || node.graphId !== graphId ||
+    !isNodeVisibleToScopes(node, viewerScopes, store.getAclPolicy())
+  ) {
+    throw new NotFoundError(`Node '${nodeId}' not found in graph '${graphId}'`);
+  }
+  return node;
+}
+
 function findVisibleNode(
   store: GraphStore,
   graphId: string,
@@ -301,7 +317,7 @@ function findVisibleNode(
   viewerScopes: string[] | undefined,
 ): GraphNode | undefined {
   try {
-    return store.getNode(graphId, nodeId, { viewerScopes });
+    return requireVisibleNode(store, graphId, nodeId, viewerScopes);
   } catch (err) {
     if (err instanceof NotFoundError) return undefined;
     throw err;
@@ -823,7 +839,7 @@ export function createContextGraphServer(
             }
             for (const targetId of inlineTargets) {
               if (candidateId !== undefined && targetId === candidateId) continue;
-              store.getNode(graphId, targetId, { viewerScopes });
+              requireVisibleNode(store, graphId, targetId, viewerScopes);
             }
           }
           try {
@@ -866,7 +882,15 @@ export function createContextGraphServer(
         const nodeItemMatch = subPath.match(/^nodes\/([^/]+)$/);
         if (nodeItemMatch && method === "GET") {
           const nodeId = decodeURIComponent(nodeItemMatch[1]!);
+          const node = requireVisibleNode(store, graphId, nodeId, viewerScopes);
           const expanded = store.expandNode(graphId, nodeId, { viewerScopes });
+          if (
+            expanded.nodeId !== node.id || expanded.content !== node.content ||
+            expanded.version !== node.version || expanded.status !== node.status ||
+            expanded.resourceKey !== node.resourceKey
+          ) {
+            throw new NotFoundError(`Node '${nodeId}' not found in graph '${graphId}'`);
+          }
           sendJson(res, 200, { ok: true, ...expanded }, origin);
           return;
         }
@@ -874,9 +898,9 @@ export function createContextGraphServer(
           const nodeId = decodeURIComponent(nodeItemMatch[1]!);
           const body = await readJsonBody(req);
           validateAllowUntrustedContent(body.allowUntrustedContent);
-          store.getNode(graphId, nodeId, { viewerScopes });
+          requireVisibleNode(store, graphId, nodeId, viewerScopes);
           store.updateNode(graphId, nodeId, body as unknown as UpdateNodePatch);
-          const node = store.getNode(graphId, nodeId, { viewerScopes });
+          const node = requireVisibleNode(store, graphId, nodeId, viewerScopes);
           sendJson(res, 200, { ok: true, node }, origin);
           return;
         }
@@ -889,8 +913,8 @@ export function createContextGraphServer(
           }
           const sourceId = requireNonEmptyString(body.sourceId, "sourceId");
           const targetId = requireNonEmptyString(body.targetId, "targetId");
-          store.getNode(graphId, sourceId, { viewerScopes });
-          store.getNode(graphId, targetId, { viewerScopes });
+          requireVisibleNode(store, graphId, sourceId, viewerScopes);
+          requireVisibleNode(store, graphId, targetId, viewerScopes);
           const writeOptions = { viewerScopes };
           const edge = store.runWithScopedWrites(writeOptions, () =>
             store.addEdge(graphId, { ...body, kind, sourceId, targetId }, writeOptions),

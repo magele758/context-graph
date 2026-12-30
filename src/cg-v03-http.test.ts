@@ -522,7 +522,7 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
       201,
     );
     assert.equal((coreCas.node as Json).id, "core_doc_write");
-    assert.equal((coreCas.node as Json).version, 1);
+    assert.equal((coreCas.node as Json).version, 2);
     const coreSupersede = await expectJson(
       await writeJson(`${graphUrl}/nodes?viewerScopes=team:core`, {
         id: "core_doc_write_v2",
@@ -531,13 +531,13 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
         aclScopes: ["team:core"],
         content: "Core team doc v2",
         expectedParentNodeId: "core_doc_write",
-        expectedVersion: 1,
+        expectedVersion: 2,
         onConflict: "reject",
       }),
       201,
     );
     assert.equal((coreSupersede.node as Json).id, "core_doc_write_v2");
-    assert.equal((coreSupersede.node as Json).version, 2);
+    assert.equal((coreSupersede.node as Json).version, 3);
     assert.deepEqual(app.store.getNodeRaw(graphId, "secret_cas_head"), originalSecretHead);
     assert.equal(app.store.getNodeRaw(graphId, "core_doc_write").supersededBy, "core_doc_write_v2");
     assert.equal(
@@ -913,7 +913,7 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     assert.deepEqual(first.supersededNodeIds, []);
     const [artifact, command] = first.addedNodes as Json[];
     assert.equal(artifact?.turn, 4);
-    assert.equal(artifact?.version, 2);
+    assert.equal(artifact?.version, 3);
     assert.equal(command?.turn, 4);
     assert.deepEqual(app.store.getNodeRaw(graphId, hidden.id), hidden);
     assert.deepEqual(app.store.getNodeRaw(graphId, pinned.id), pinned);
@@ -1122,6 +1122,60 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
     }
   });
 
+  for (const strictCodingAgentMode of [false, true]) {
+    const mode = strictCodingAgentMode ? "strict" : "default";
+    it(`enforces node visibility in ${mode} mode with a legacy getNode override`, async () => {
+      class LegacyStore extends GraphStore {
+        override getNode(graphId: string, nodeId: string) {
+          return super.getNode(graphId, nodeId);
+        }
+      }
+
+      const store = new LegacyStore(":memory:", { aclPolicy: { strictCodingAgentMode: false, denyScopes: [] } });
+      const legacyApp = createContextGraphServer({ store, authToken: "", strictCodingAgentMode });
+      try {
+        const graphId = "http_v03_legacy_get_node";
+        store.createGraph({ id: graphId, name: graphId });
+        const visible = store.addNode(graphId, { id: "visible", kind: "fact", content: "Public record" });
+        const hidden = store.addNode(graphId, {
+          id: "hidden", kind: "fact", content: "Restricted team record", aclScopes: ["team:secret"],
+        });
+        const before = store.getRawGraphSnapshot(graphId);
+        const { url } = await legacyApp.start(0, "127.0.0.1");
+        const graphUrl = `${url}/v1/graphs/${graphId}`;
+        const scopes = "?viewerScopes=team:core";
+        const nodeUrl = `${graphUrl}/nodes/${hidden.id}${scopes}`;
+        const errorOptions = { status: 404, hiddenText: hidden.content };
+
+        assert.equal(legacyApp.store.getAclPolicy().strictCodingAgentMode, strictCodingAgentMode);
+        assert.throws(
+          () => legacyApp.store.expandNode(graphId, hidden.id, { viewerScopes: ["team:core"] }),
+          { code: "NOT_FOUND" },
+        );
+        await expectJson(await fetch(`${graphUrl}/nodes/${visible.id}${scopes}`));
+        await expectError(await fetch(nodeUrl), "NOT_FOUND", errorOptions);
+        await expectError(await writeJson(nodeUrl, { content: "Replacement" }, "PATCH"), "NOT_FOUND", errorOptions);
+        assert.deepEqual(store.getNodeRaw(graphId, hidden.id), hidden);
+
+        for (const [sourceId, targetId] of [[visible.id, hidden.id], [hidden.id, visible.id]]) {
+          await expectError(await writeJson(`${graphUrl}/edges${scopes}`, {
+            sourceId, targetId, kind: "depends_on",
+          }), "NOT_FOUND", errorOptions);
+        }
+        await expectError(await writeJson(`${graphUrl}/nodes${scopes}`, {
+          id: "inline", kind: "fact", content: "Inline edge source", dependsOn: [hidden.id],
+        }), "NOT_FOUND", errorOptions);
+        await expectError(await writeJson(`${graphUrl}/ingest${scopes}`, {
+          facts: [{ id: "pending", content: "Pending fact" }], retractNodeIds: [hidden.id],
+        }), "NOT_FOUND", errorOptions);
+        assert.deepEqual(store.getRawGraphSnapshot(graphId), before);
+      } finally {
+        await legacyApp.close();
+        store.close();
+      }
+    });
+  }
+
   it("enforces REST and Streamable HTTP MCP write scopes with a non-extensible legacy store", async () => {
     class LegacyStore extends GraphStore {
       override getAclPolicy() {
@@ -1175,7 +1229,7 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
         kind: "fact", content: "Visible team record", resourceKey: "team:record",
         expectedVersion: 77, onConflict: "reject",
       }), 201);
-      assert.equal((core.node as Json).version, 1);
+      assert.equal((core.node as Json).version, 2);
       await expectError(
         await writeJson(`${graphUrl}/ingest?viewerScopes=*`, { retractNodeIds: [privateNode.id] }),
         "NOT_FOUND",
