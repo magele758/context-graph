@@ -504,7 +504,7 @@ export class ContextGraphMcpSession {
 
   constructor(store: GraphStore, options?: { scopeWrites?: boolean }) {
     this.store = store;
-    this.scopeWrites = options?.scopeWrites === true;
+    this.scopeWrites = options?.scopeWrites !== false;
   }
 
   private scopedWrite<T>(args: Record<string, unknown>, write: (opts?: ExpandNodeOptions) => T): T {

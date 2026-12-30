@@ -7,6 +7,7 @@ import {
   ingestToolArtifacts,
   isNodeVisibleToScopes,
   validateIngestArtifactsOptions,
+  type AddNodeInput,
   type GraphNode,
   type ToolTrajectoryEvent,
 } from "./index.ts";
@@ -707,6 +708,30 @@ describe("Context Graph store hardening", () => {
       const merge = store.mergeGraph(destination.id, { sourceGraphId: fork.graph.id });
       assert.equal(merge.addedNodes.length, 1);
       assertUntrusted(merge.addedNodes[0]!);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("rejects secrets in resource keys and evidence reference fields without echoing them", () => {
+    const store = new GraphStore();
+    try {
+      const graph = store.createGraph({ name: "Guarded node references" });
+      const fields: Pick<AddNodeInput, "resourceKey" | "evidenceRefs">[] = [
+        { resourceKey: `file:${SECRET}` },
+        { evidenceRefs: [{ kind: "file", ref: `src/${SECRET}.ts` }] },
+        { evidenceRefs: [{ kind: "file", ref: "src/example.ts", label: `Example ${SECRET}` }] },
+      ];
+
+      for (const field of fields) {
+        assertWriteRejected(() => store.addNode(graph.id, {
+          kind: "fact",
+          content: "Safe body",
+          ...field,
+          allowUntrustedContent: true,
+        }), "SECRET_DETECTED");
+      }
+      assert.deepEqual(store.listNodes(graph.id), []);
     } finally {
       store.close();
     }
