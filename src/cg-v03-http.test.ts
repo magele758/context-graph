@@ -1910,4 +1910,457 @@ describe("Context Graph v0.3 HTTP REST surface", () => {
       await authed.close();
     }
   });
+
+  describe("DELETE /v1/graphs/:id ACL enforcement", () => {
+    async function expectAclForbiddenDelete(
+      response: Response,
+      hiddenValues: readonly string[],
+    ): Promise<void> {
+      const rawResponse = await response.text();
+      assert.equal(response.status, 403, `${response.url}: expected 403, got ${response.status}`);
+      for (const hidden of hiddenValues) {
+        assert.equal(
+          rawResponse.includes(hidden),
+          false,
+          `${response.url} leaked forbidden value '${hidden}'`,
+        );
+      }
+      const body = JSON.parse(rawResponse) as Json;
+      assert.equal(body.ok, false, response.url);
+      const error = body.error as Json;
+      assert.deepEqual(Object.keys(error).sort(), ["code", "message"], response.url);
+      assert.equal(error.code, "ACL_FORBIDDEN", response.url);
+      assert.equal(typeof error.message, "string", response.url);
+      assert.equal(/\d/.test(String(error.message)), false, `${response.url} leaked numeric counts`);
+    }
+
+    it("returns deleted: false for a non-existent graph and deletes a public-only graph", async () => {
+      const missingRes = await fetch(`${baseUrl}/v1/graphs/http_v03_delete_nonexistent`, {
+        method: "DELETE",
+      });
+      const missingBody = await expectJson(missingRes, 200);
+      assert.deepEqual(missingBody, { ok: true, deleted: false });
+
+      const publicGraphId = "http_v03_delete_public_only";
+      await createGraph(publicGraphId);
+      await addNode(publicGraphId, {
+        id: "pub_delete_node",
+        kind: "fact",
+        content: "Public graph node safe to delete",
+        aclScopes: [],
+      });
+
+      const deletedRes = await fetch(`${baseUrl}/v1/graphs/${publicGraphId}`, {
+        method: "DELETE",
+      });
+      const deletedBody = await expectJson(deletedRes, 200);
+      assert.deepEqual(deletedBody, { ok: true, deleted: true });
+      assert.equal(app.store.hasGraph(publicGraphId), false);
+      await expectError(await fetch(`${baseUrl}/v1/graphs/${publicGraphId}`), "NOT_FOUND", {
+        status: 404,
+      });
+    });
+
+    it("forbids deleting graphs with hidden personal:private or team:secret nodes without leaks and allows authorized deletion in normal mode", async () => {
+      const privateGraphId = "http_v03_delete_private_graph";
+      const privateNodeId = "priv_delete_node_alpha";
+      const privateContent = "PRIVATE_DELETE_SECRET_PAYLOAD_ALPHA";
+      await createGraph(privateGraphId);
+      await addNode(privateGraphId, {
+        id: "pub_peer_private",
+        kind: "fact",
+        content: "Public sibling node",
+        aclScopes: [],
+      });
+      await addNode(privateGraphId, {
+        id: privateNodeId,
+        kind: "fact",
+        content: privateContent,
+        aclScopes: ["personal:private"],
+      });
+      const beforePrivate = app.store.getRawGraphSnapshot(privateGraphId);
+
+      // Omitted viewerScopes cannot see personal:private -> 403 ACL_FORBIDDEN, graph intact, zero leaks.
+      await expectAclForbiddenDelete(
+        await fetch(`${baseUrl}/v1/graphs/${privateGraphId}`, { method: "DELETE" }),
+        [privateNodeId, privateContent, "personal:private"],
+      );
+      assert.equal(app.store.hasGraph(privateGraphId), true);
+      assert.deepEqual(app.store.getRawGraphSnapshot(privateGraphId), beforePrivate);
+
+      // Normal mode with explicit ?viewerScopes=personal:private succeeds and removes the graph.
+      const authorizedPrivate = await expectJson(
+        await fetch(`${baseUrl}/v1/graphs/${privateGraphId}?viewerScopes=personal:private`, {
+          method: "DELETE",
+        }),
+        200,
+      );
+      assert.deepEqual(authorizedPrivate, { ok: true, deleted: true });
+      assert.equal(app.store.hasGraph(privateGraphId), false);
+
+      // team:secret node blocks ?viewerScopes=team:core with 403 ACL_FORBIDDEN.
+      const teamGraphId = "http_v03_delete_team_secret_graph";
+      const teamSecretNodeId = "team_secret_delete_node";
+      const teamSecretContent = "TEAM_SECRET_DELETE_PAYLOAD";
+      await createGraph(teamGraphId);
+      await addNode(teamGraphId, {
+        id: "team_core_node",
+        kind: "fact",
+        content: "Visible team:core node",
+        aclScopes: ["team:core"],
+      });
+      await addNode(teamGraphId, {
+        id: teamSecretNodeId,
+        kind: "fact",
+        content: teamSecretContent,
+        aclScopes: ["team:secret"],
+      });
+      const beforeTeam = app.store.getRawGraphSnapshot(teamGraphId);
+
+      await expectAclForbiddenDelete(
+        await fetch(`${baseUrl}/v1/graphs/${teamGraphId}?viewerScopes=team:core`, {
+          method: "DELETE",
+        }),
+        [teamSecretNodeId, teamSecretContent, "team:secret"],
+      );
+      assert.equal(app.store.hasGraph(teamGraphId), true);
+      assert.deepEqual(app.store.getRawGraphSnapshot(teamGraphId), beforeTeam);
+
+      // Normal mode wildcard ?viewerScopes=* deletes graphs containing private & secret nodes.
+      const wildcardGraphId = "http_v03_delete_wildcard_graph";
+      await createGraph(wildcardGraphId);
+      await addNode(wildcardGraphId, {
+        id: "wildcard_priv_node",
+        kind: "fact",
+        content: "Private node removed via wildcard in normal mode",
+        aclScopes: ["personal:private"],
+      });
+      await addNode(wildcardGraphId, {
+        id: "wildcard_team_node",
+        kind: "fact",
+        content: "Team secret node removed via wildcard in normal mode",
+        aclScopes: ["team:secret"],
+      });
+      const wildcardDeleted = await expectJson(
+        await fetch(`${baseUrl}/v1/graphs/${wildcardGraphId}?viewerScopes=*`, {
+          method: "DELETE",
+        }),
+        200,
+      );
+      assert.deepEqual(wildcardDeleted, { ok: true, deleted: true });
+      assert.equal(app.store.hasGraph(wildcardGraphId), false);
+    });
+
+    it("blocks DELETE /v1/graphs/:id with 403 ACL_FORBIDDEN under strictCodingAgentMode even with personal:private or *", async () => {
+      const strictApp = createContextGraphServer({
+        dataPath: ":memory:",
+        port: 0,
+        authToken: "",
+        strictCodingAgentMode: true,
+        privateScopes: ["personal:private"],
+        denyScopes: [],
+      });
+      const bound = await strictApp.start(0, "127.0.0.1");
+      try {
+        const strictPrivateGraphId = "http_v03_delete_strict_private";
+        const privateNodeId = "strict_priv_delete_node";
+        const privateContent = "STRICT_PRIVATE_DELETE_PAYLOAD";
+        await createGraph(strictPrivateGraphId, strictPrivateGraphId, bound.url);
+        strictApp.store.addNode(strictPrivateGraphId, {
+          id: "strict_pub_peer",
+          kind: "fact",
+          content: "Public peer in strict graph",
+          aclScopes: [],
+        });
+        strictApp.store.addNode(strictPrivateGraphId, {
+          id: privateNodeId,
+          kind: "fact",
+          content: privateContent,
+          aclScopes: ["personal:private"],
+        });
+        const beforeStrict = strictApp.store.getRawGraphSnapshot(strictPrivateGraphId);
+
+        for (const query of ["", "?viewerScopes=personal:private", "?viewerScopes=*"]) {
+          await expectAclForbiddenDelete(
+            await fetch(`${bound.url}/v1/graphs/${strictPrivateGraphId}${query}`, {
+              method: "DELETE",
+            }),
+            [privateNodeId, privateContent, "personal:private"],
+          );
+          assert.equal(strictApp.store.hasGraph(strictPrivateGraphId), true);
+          assert.deepEqual(strictApp.store.getRawGraphSnapshot(strictPrivateGraphId), beforeStrict);
+        }
+
+        // Public-only graphs remain deletable under strictCodingAgentMode.
+        const strictPublicGraphId = "http_v03_delete_strict_public";
+        await createGraph(strictPublicGraphId, strictPublicGraphId, bound.url);
+        await addNode(
+          strictPublicGraphId,
+          { id: "strict_pub_only", kind: "fact", content: "Public only", aclScopes: [] },
+          bound.url,
+        );
+        const strictPublicDeleted = await expectJson(
+          await fetch(`${bound.url}/v1/graphs/${strictPublicGraphId}`, { method: "DELETE" }),
+          200,
+        );
+        assert.deepEqual(strictPublicDeleted, { ok: true, deleted: true });
+        assert.equal(strictApp.store.hasGraph(strictPublicGraphId), false);
+      } finally {
+        await strictApp.close();
+      }
+    });
+  });
+
+  describe("HTTP zero-echo secret protection", () => {
+    it("never echoes secret strings in 400 VALIDATION_ERROR responses across REST endpoints", async () => {
+      const secretCore = "HttpValidationNoEchoSecret123456";
+      const secret = ["sk", "ant", "api03", secretCore].join("-");
+      const graphId = "http_v03_validation_no_echo";
+      const graphUrl = `${baseUrl}/v1/graphs/${graphId}`;
+      await createGraph(graphId);
+      await addNode(graphId, { id: "patch_target", kind: "fact", content: "Original patch target" });
+      await addNode(graphId, { id: "edge_src", kind: "fact", content: "Edge source" });
+      await addNode(graphId, { id: "edge_dst", kind: "fact", content: "Edge destination" });
+      const before = app.store.getRawGraphSnapshot(graphId);
+
+      const cases: ReadonlyArray<{ label: string; request: () => Promise<Response> }> = [
+        {
+          label: "POST /nodes evidenceRefs[0].kind",
+          request: () =>
+            writeJson(`${graphUrl}/nodes`, {
+              kind: "fact",
+              content: "Safe node content",
+              evidenceRefs: [{ kind: secret, ref: "src/app.ts" }],
+            }),
+        },
+        {
+          label: "POST /nodes authority",
+          request: () =>
+            writeJson(`${graphUrl}/nodes`, {
+              kind: "fact",
+              content: "Safe node content",
+              authority: secret,
+            }),
+        },
+        {
+          label: "POST /nodes onConflict",
+          request: () =>
+            writeJson(`${graphUrl}/nodes`, {
+              kind: "fact",
+              content: "Safe node content",
+              onConflict: secret,
+            }),
+        },
+        {
+          label: "POST /nodes kind",
+          request: () =>
+            writeJson(`${graphUrl}/nodes`, {
+              kind: secret,
+              content: "Safe node content",
+            }),
+        },
+        {
+          label: "PATCH /nodes/:nodeId tier",
+          request: () => writeJson(`${graphUrl}/nodes/patch_target`, { tier: secret }, "PATCH"),
+        },
+        {
+          label: "PATCH /nodes/:nodeId status",
+          request: () => writeJson(`${graphUrl}/nodes/patch_target`, { status: secret }, "PATCH"),
+        },
+        {
+          label: "POST /edges kind",
+          request: () =>
+            writeJson(`${graphUrl}/edges`, {
+              sourceId: "edge_src",
+              targetId: "edge_dst",
+              kind: secret,
+            }),
+        },
+        {
+          label: "GET /knowledge-bundle kinds",
+          request: () => fetch(`${graphUrl}/knowledge-bundle?kinds=${encodeURIComponent(secret)}`),
+        },
+        {
+          label: "GET /knowledge-bundle minAuthority",
+          request: () =>
+            fetch(`${graphUrl}/knowledge-bundle?minAuthority=${encodeURIComponent(secret)}`),
+        },
+        {
+          label: "POST /knowledge-bundle kinds",
+          request: () => writeJson(`${graphUrl}/knowledge-bundle`, { kinds: [secret] }),
+        },
+        {
+          label: "POST /knowledge-bundle minAuthority",
+          request: () => writeJson(`${graphUrl}/knowledge-bundle`, { minAuthority: secret }),
+        },
+      ];
+
+      for (const { label, request } of cases) {
+        const res = await request();
+        const rawResponse = await res.text();
+        assert.equal(res.status, 400, `${label}: expected 400, got ${res.status}`);
+        assert.equal(rawResponse.includes(secret), false, `${label}: echoed full secret`);
+        assert.equal(rawResponse.includes(secretCore), false, `${label}: echoed secret core`);
+        const body = JSON.parse(rawResponse) as Json;
+        assert.equal(body.ok, false, label);
+        const error = body.error as Json;
+        assert.equal(error.code, "VALIDATION_ERROR", label);
+        assert.equal(typeof error.message, "string", label);
+      }
+
+      assert.deepEqual(app.store.getRawGraphSnapshot(graphId), before);
+    });
+
+    it("scans artifact args across read_file, grep/search, and other tools before prune and persists zero nodes on SECRET_DETECTED", async () => {
+      const secretCore = "HttpArtifactArgsSecret1234567890";
+      const secret = ["sk", "ant", "api03", secretCore].join("-");
+      const graphId = "http_v03_artifact_args_secret_scan";
+      const graphUrl = `${baseUrl}/v1/graphs/${graphId}`;
+      await createGraph(graphId);
+
+      const makeBenignRead = (index: number) => ({
+        callId: `benign-read-${index}`,
+        tool: "read_file",
+        args: { path: "src/benign.ts" },
+        ok: true,
+        output: "export const BENIGN = 1;",
+      });
+
+      const cases: ReadonlyArray<{
+        label: string;
+        events: Json[];
+        extra?: Json;
+      }> = [
+        {
+          label: "read_file secret in args.path after benign event",
+          events: [
+            makeBenignRead(1),
+            {
+              callId: "read-secret-path",
+              tool: "read_file",
+              args: { path: `src/${secret}.ts` },
+              ok: true,
+              output: "export const SAFE_OUTPUT = true;",
+            },
+          ],
+        },
+        {
+          label: "read_file secret in custom arg key superseding benign read",
+          events: [
+            makeBenignRead(2),
+            {
+              callId: "read-secret-custom-arg",
+              tool: "read_file",
+              args: { path: "src/benign.ts", extraHeader: `Bearer ${secret}` },
+              ok: true,
+              output: "export const BENIGN = 2;",
+            },
+          ],
+        },
+        {
+          label: "grep secret in args.query after benign event",
+          events: [
+            makeBenignRead(3),
+            {
+              callId: "grep-secret-query",
+              tool: "grep",
+              args: { query: secret, path: "src" },
+              ok: true,
+              output: "No matches found.",
+            },
+          ],
+        },
+        {
+          label: "grep secret in custom arg key after benign event",
+          events: [
+            makeBenignRead(4),
+            {
+              callId: "grep-secret-custom-arg",
+              tool: "grep",
+              args: { query: "export const", path: "src", customMeta: { token: secret } },
+              ok: true,
+              output: "src/benign.ts:1:export const BENIGN = 1;",
+            },
+          ],
+        },
+        {
+          label: "grep_search secret in args.path after benign event",
+          events: [
+            makeBenignRead(5),
+            {
+              callId: "grep-search-secret-path",
+              tool: "grep_search",
+              args: { path: `config/${secret}`, query: "timeout" },
+              ok: true,
+              output: "No matches found.",
+            },
+          ],
+        },
+        {
+          label: "search (other-classified) tool secret in args.query after benign event",
+          events: [
+            makeBenignRead(6),
+            {
+              callId: "search-secret-query",
+              tool: "search",
+              args: { query: `lookup ${secret}` },
+              ok: true,
+              output: "0 results",
+            },
+          ],
+        },
+        {
+          label: "other tool secret in custom arg key after benign event (even with allowUntrustedContent)",
+          events: [
+            makeBenignRead(7),
+            {
+              callId: "other-secret-custom-arg",
+              tool: "custom_other_tool",
+              args: { customKey: secret },
+              ok: true,
+              output: "done",
+            },
+          ],
+          extra: { allowUntrustedContent: true },
+        },
+        {
+          label: "other tool standalone secret in args.path",
+          events: [
+            {
+              callId: "other-secret-path",
+              tool: "custom_other_tool",
+              args: { path: `secrets/${secret}.json` },
+              ok: true,
+              output: "ok",
+            },
+          ],
+        },
+      ];
+
+      for (const { label, events, extra } of cases) {
+        const res = await writeJson(`${graphUrl}/ingest-artifacts`, {
+          events,
+          prune: true,
+          ...(extra ?? {}),
+        });
+        const rawResponse = await res.text();
+        assert.equal(res.status, 400, `${label}: expected 400, got ${res.status}`);
+        assert.equal(rawResponse.includes(secret), false, `${label}: echoed full secret`);
+        assert.equal(rawResponse.includes(secretCore), false, `${label}: echoed secret core`);
+        const body = JSON.parse(rawResponse) as Json;
+        assert.equal(body.ok, false, label);
+        assert.equal(body.pruned, undefined, `${label}: should fail before prune`);
+        const error = body.error as Json;
+        assert.equal(error.code, "SECRET_DETECTED", label);
+        assert.equal(typeof error.message, "string", label);
+        assert.deepEqual(app.store.listAllNodesRaw(graphId), [], `${label}: persisted nodes`);
+        assert.deepEqual(app.store.listAllEdgesRaw(graphId), [], `${label}: persisted edges`);
+        assert.deepEqual(
+          (await expectJson(await fetch(`${graphUrl}/nodes`))).nodes,
+          [],
+          `${label}: HTTP nodes non-empty`,
+        );
+      }
+    });
+  });
 });

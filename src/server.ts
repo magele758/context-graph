@@ -371,7 +371,7 @@ function parseKindsQuery(params: URLSearchParams): NodeKind[] | undefined {
       const trimmed = part.trim();
       if (!trimmed) continue;
       if (!NODE_KINDS.includes(trimmed as NodeKind)) {
-        validationError(`Invalid 'kinds' value '${trimmed}'`);
+        validationError(`Invalid 'kinds' value; expected one of: ${NODE_KINDS.join(", ")}`);
       }
       kinds.push(trimmed as NodeKind);
     }
@@ -388,7 +388,7 @@ function parseKnowledgeBundleQuery(params: URLSearchParams): KnowledgeBundleOpti
   if (params.has("minAuthority")) {
     const minAuthority = requireNonEmptyString(params.get("minAuthority") ?? "", "minAuthority");
     if (!NODE_AUTHORITIES.includes(minAuthority as NodeAuthority)) {
-      validationError(`Invalid 'minAuthority' value '${minAuthority}'`);
+      validationError(`Invalid 'minAuthority' value; expected one of: ${NODE_AUTHORITIES.join(", ")}`);
     }
     opts.minAuthority = minAuthority as NodeAuthority;
   }
@@ -408,7 +408,7 @@ function parseKnowledgeBundleBody(body: Record<string, unknown>): KnowledgeBundl
       const trimmed = kind.trim();
       if (!trimmed) continue;
       if (!NODE_KINDS.includes(trimmed as NodeKind)) {
-        validationError(`Invalid 'kinds' value '${trimmed}'`);
+        validationError(`Invalid 'kinds' value; expected one of: ${NODE_KINDS.join(", ")}`);
       }
       kinds.push(trimmed as NodeKind);
     }
@@ -416,7 +416,7 @@ function parseKnowledgeBundleBody(body: Record<string, unknown>): KnowledgeBundl
   }
   if (body.minAuthority !== undefined) {
     if (typeof body.minAuthority !== "string" || !NODE_AUTHORITIES.includes(body.minAuthority as NodeAuthority)) {
-      validationError(`Invalid 'minAuthority' value '${String(body.minAuthority)}'`);
+      validationError(`Invalid 'minAuthority' value; expected one of: ${NODE_AUTHORITIES.join(", ")}`);
     }
     opts.minAuthority = body.minAuthority as NodeAuthority;
   }
@@ -476,7 +476,7 @@ function validateEvidenceRefs(raw: unknown): EvidenceRef[] {
       validationError("Each evidenceRefs item must be an object");
     }
     if (typeof item.kind !== "string" || !EVIDENCE_REF_KINDS.includes(item.kind as EvidenceRef["kind"])) {
-      validationError(`Invalid evidenceRefs.kind '${String(item.kind)}'`);
+      validationError(`Invalid 'evidenceRefs.kind'; expected one of: ${EVIDENCE_REF_KINDS.join(", ")}`);
     }
     const ref = requireNonEmptyString(item.ref, "evidenceRefs.ref");
     const parsed: EvidenceRef = { kind: item.kind as EvidenceRef["kind"], ref };
@@ -568,7 +568,7 @@ function validateAddNodeV03Fields(body: Record<string, unknown>): void {
   }
   if (body.authority !== undefined) {
     if (typeof body.authority !== "string" || !NODE_AUTHORITIES.includes(body.authority as NodeAuthority)) {
-      validationError(`Invalid authority '${String(body.authority)}'`);
+      validationError(`Invalid 'authority'; expected one of: ${NODE_AUTHORITIES.join(", ")}`);
     }
   }
   if (body.aclScopes !== undefined) {
@@ -588,7 +588,7 @@ function validateAddNodeV03Fields(body: Record<string, unknown>): void {
     }
   }
   if (body.onConflict !== undefined && body.onConflict !== "fork_conflict" && body.onConflict !== "reject") {
-    validationError(`Invalid onConflict '${String(body.onConflict)}'`);
+    validationError("Invalid 'onConflict'; expected 'fork_conflict' or 'reject'");
   }
   validateTtlOptions(body.ttlSeconds, body.ttlDays);
   validateAllowUntrustedContent(body.allowUntrustedContent);
@@ -820,7 +820,10 @@ export function createContextGraphServer(
         }
 
         if (!subPath && method === "DELETE") {
-          const deleted = store.deleteGraph(graphId);
+          const writeOptions = { viewerScopes };
+          const deleted = store.runWithScopedWrites(writeOptions, () =>
+            store.deleteGraph(graphId, writeOptions),
+          );
           sendJson(res, 200, { ok: true, deleted }, origin);
           return;
         }
@@ -898,8 +901,11 @@ export function createContextGraphServer(
           const nodeId = decodeURIComponent(nodeItemMatch[1]!);
           const body = await readJsonBody(req);
           validateAllowUntrustedContent(body.allowUntrustedContent);
+          const writeOptions = { viewerScopes };
           requireVisibleNode(store, graphId, nodeId, viewerScopes);
-          store.updateNode(graphId, nodeId, body as unknown as UpdateNodePatch);
+          store.runWithScopedWrites(writeOptions, () =>
+            store.updateNode(graphId, nodeId, body as unknown as UpdateNodePatch, writeOptions),
+          );
           const node = requireVisibleNode(store, graphId, nodeId, viewerScopes);
           sendJson(res, 200, { ok: true, node }, origin);
           return;
@@ -909,7 +915,7 @@ export function createContextGraphServer(
           const body = await readJsonBody(req);
           const kind = body.kind as AddEdgeInput["kind"];
           if (!EDGE_KINDS.includes(kind)) {
-            validationError(`Invalid edge kind '${String(kind)}'`);
+            validationError(`Invalid edge 'kind'; expected one of: ${EDGE_KINDS.join(", ")}`);
           }
           const sourceId = requireNonEmptyString(body.sourceId, "sourceId");
           const targetId = requireNonEmptyString(body.targetId, "targetId");
@@ -1048,9 +1054,10 @@ export function createContextGraphServer(
           const body = await readJsonBody(req);
           const input = parseResolveConflictBody(body);
           const bodyScopes = validateCompileOptions({ viewerScopes: body.viewerScopes }).viewerScopes;
-          const { winner, loser, supersedesEdge } = store.resolveConflict(graphId, input, {
-            viewerScopes: bodyScopes ?? viewerScopes,
-          });
+          const writeOptions = { viewerScopes: bodyScopes ?? viewerScopes };
+          const { winner, loser, supersedesEdge } = store.runWithScopedWrites(writeOptions, () =>
+            store.resolveConflict(graphId, input, writeOptions),
+          );
           sendJson(res, 200, { ok: true, winner, loser, supersedesEdge }, origin);
           return;
         }

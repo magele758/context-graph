@@ -394,7 +394,7 @@ describe("v0.3 personal:private redline and scope wildcards", () => {
     );
 
     // cg_resolve_conflict refuses to mutate or return ACL-hidden nodes without visibility.
-    store.addEdge("g", { sourceId: "pub", targetId: "priv", kind: "conflicts_with" });
+    store.addEdge("g", { sourceId: "pub", targetId: "priv", kind: "conflicts_with" }, { viewerScopes: ["personal:private"] });
     for (const pair of [
       { winnerNodeId: "pub", loserNodeId: "priv" },
       { winnerNodeId: "priv", loserNodeId: "pub" },
@@ -437,6 +437,11 @@ describe("v0.3 personal:private redline and scope wildcards", () => {
   itWithGraph("always blocks personal:private in strict coding-agent mode", () => {
     add({ id: "priv", content: "PRIVATE-MARK", aclScopes: ["personal:private"] });
     add({ id: "code", content: "CODE-MARK", aclScopes: ["coding:repo-a"] });
+    store.addEdge(
+      "g",
+      { sourceId: "code", targetId: "priv", kind: "conflicts_with" },
+      { viewerScopes: ["personal:private", "coding:*"] },
+    );
     const previous = process.env.CG_STRICT_CODING_AGENT_MODE;
     process.env.CG_STRICT_CODING_AGENT_MODE = "1";
     try {
@@ -453,7 +458,6 @@ describe("v0.3 personal:private redline and scope wildcards", () => {
       assert.equal(expand.code, "NOT_FOUND");
       const mermaid = call("cg_export_mermaid", { graphId: "g", viewerScopes: ["personal:private"] });
       assert.ok(!mermaid.mermaid.includes("N_priv"));
-      store.addEdge("g", { sourceId: "code", targetId: "priv", kind: "conflicts_with" });
       for (const viewerScopes of [["personal:private", "coding:*"], ["*"]]) {
         const deniedResolve = call("cg_resolve_conflict", {
           graphId: "g", winnerNodeId: "code", loserNodeId: "priv", viewerScopes,
@@ -694,6 +698,197 @@ describe("v0.3 MCP security guard", () => {
     assertInvalid("cg_add_node", { kind: "fact", content: "x", allowUntrustedContent: "true" });
     assertInvalid("cg_ingest_turn", { allowUntrustedContent: 1 });
     assertInvalid("cg_ingest_artifacts", { events: [], allowUntrustedContent: "true" });
+  });
+
+  itWithGraph("never echoes secret-shaped invalid enum values in MCP VALIDATION_ERROR responses", () => {
+    const validationSecretCore = ["McpValidationNoEcho", "Secret123456"].join("");
+    const validationSecret = ["sk", "ant", "api03", validationSecretCore].join("-");
+    add({ id: "a", content: "alpha" });
+    add({ id: "b", content: "beta" });
+
+    const cases: Array<[string, string, Record<string, unknown>]> = [
+      [
+        "cg_add_node evidenceRefs[0].kind",
+        "cg_add_node",
+        {
+          kind: "fact",
+          content: "safe content",
+          evidenceRefs: [{ kind: validationSecret, ref: "src/app.ts" }],
+        },
+      ],
+      [
+        "cg_add_node kind",
+        "cg_add_node",
+        { kind: validationSecret, content: "safe content" },
+      ],
+      [
+        "cg_add_node authority",
+        "cg_add_node",
+        { kind: "fact", content: "safe content", authority: validationSecret },
+      ],
+      [
+        "cg_add_node onConflict",
+        "cg_add_node",
+        { kind: "fact", content: "safe content", onConflict: validationSecret },
+      ],
+      [
+        "cg_link_nodes kind",
+        "cg_link_nodes",
+        { sourceId: "a", targetId: "b", kind: validationSecret },
+      ],
+    ];
+
+    for (const [label, toolName, toolArgs] of cases) {
+      const res = rpc("tools/call", {
+        name: toolName,
+        arguments: { graphId: "g", ...toolArgs },
+      });
+      assert.equal(res.result.isError, true, `${label}: expected isError=true`);
+      const rawJsonRpc = JSON.stringify(res);
+      assert.ok(!rawJsonRpc.includes(validationSecret), `${label}: raw JSON-RPC response echoed full secret`);
+      assert.ok(!rawJsonRpc.includes(validationSecretCore), `${label}: raw JSON-RPC response echoed secret core`);
+      const parsed = JSON.parse(res.result.content[0].text);
+      assert.equal(parsed.ok, false, `${label}: expected ok=false`);
+      assert.equal(parsed.code, "VALIDATION_ERROR", `${label}: expected VALIDATION_ERROR`);
+    }
+
+    assert.equal(store.getStats("g").totalNodes, 2);
+    assert.equal(store.listAllEdgesRaw("g").length, 0);
+  });
+
+  itWithGraph("scans artifact event args across read_file, grep, and other tools before prune and rolls back atomically", () => {
+    const argsSecretCore = ["McpArtifactArgs", "Secret1234567890"].join("");
+    const argsSecret = ["sk", "ant", "api03", argsSecretCore].join("-");
+
+    const eventBatches: Array<{ label: string; events: Array<Record<string, unknown>> }> = [
+      {
+        label: "read_file",
+        events: [
+          {
+            callId: "benign-read-pre",
+            tool: "read_file",
+            args: { path: "src/benign.ts" },
+            ok: true,
+            output: "export const benign = true;",
+          },
+          {
+            callId: "secret-read-1",
+            tool: "read_file",
+            args: { path: "src/app.ts", authToken: argsSecret },
+            ok: true,
+            output: "export const version = 1;",
+          },
+          {
+            callId: "secret-read-2",
+            tool: "read_file",
+            args: { path: "src/app.ts" },
+            ok: true,
+            output: "export const version = 2;",
+          },
+        ],
+      },
+      {
+        label: "grep/search",
+        events: [
+          {
+            callId: "benign-grep-pre",
+            tool: "read_file",
+            args: { path: "src/benign.ts" },
+            ok: true,
+            output: "export const benign = true;",
+          },
+          {
+            callId: "secret-grep-1",
+            tool: "grep",
+            args: { path: "src", pattern: "version", header: argsSecret },
+            ok: true,
+            output: "src/app.ts:1:export const version = 1;",
+          },
+          {
+            callId: "secret-grep-2",
+            tool: "grep",
+            args: { path: "src", pattern: "version" },
+            ok: true,
+            output: "src/app.ts:1:export const version = 2;",
+          },
+        ],
+      },
+      {
+        label: "grep/search pattern",
+        events: [
+          {
+            callId: "benign-grep-pat-pre",
+            tool: "read_file",
+            args: { path: "src/benign.ts" },
+            ok: true,
+            output: "export const benign = true;",
+          },
+          {
+            callId: "secret-grep-pat",
+            tool: "grep",
+            args: { path: "src", pattern: argsSecret },
+            ok: true,
+            output: "no matches",
+          },
+        ],
+      },
+      {
+        label: "other",
+        events: [
+          {
+            callId: "benign-other-pre",
+            tool: "read_file",
+            args: { path: "src/benign.ts" },
+            ok: true,
+            output: "export const benign = true;",
+          },
+          {
+            callId: "secret-other",
+            tool: "custom_other_tool",
+            args: { endpoint: "https://internal.local", apiKey: argsSecret },
+            ok: true,
+            output: "ok",
+          },
+        ],
+      },
+      {
+        label: "other solo",
+        events: [
+          {
+            callId: "secret-other-solo",
+            tool: "custom_other_tool",
+            args: { nested: { apiKey: argsSecret } },
+            ok: true,
+            output: "ok",
+          },
+        ],
+      },
+    ];
+
+    for (const responseMode of ["full", "slim"] as const) {
+      for (const { label, events } of eventBatches) {
+        const tag = `${label} (${responseMode})`;
+        const res = rpc("tools/call", {
+          name: "cg_ingest_artifacts",
+          arguments: {
+            graphId: "g",
+            events,
+            prune: true,
+            responseMode,
+          },
+        });
+        assert.equal(res.result.isError, true, `${tag}: expected isError=true`);
+        const rawJsonRpc = JSON.stringify(res);
+        assert.ok(!rawJsonRpc.includes(argsSecret), `${tag}: raw JSON-RPC response echoed full secret`);
+        assert.ok(!rawJsonRpc.includes(argsSecretCore), `${tag}: raw JSON-RPC response echoed secret core`);
+        const parsed = JSON.parse(res.result.content[0].text);
+        assert.equal(parsed.ok, false, `${tag}: expected ok=false`);
+        assert.equal(parsed.code, "SECRET_DETECTED", `${tag}: expected SECRET_DETECTED`);
+        assert.equal(store.getStats("g").totalNodes, 0, `${tag}: expected 0 persisted nodes`);
+        assert.equal(store.listAllNodesRaw("g").length, 0, `${tag}: expected 0 raw persisted nodes`);
+        assert.equal(store.listAllEdgesRaw("g").length, 0, `${tag}: expected 0 persisted edges`);
+      }
+    }
   });
 });
 

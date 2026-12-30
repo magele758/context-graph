@@ -31,6 +31,7 @@ import {
   CycleDetectedError,
   EDGE_KINDS,
   MESSAGE_ROLES,
+  NODE_AUTHORITIES,
   NODE_KINDS,
   NODE_STATUSES,
   NotFoundError,
@@ -414,6 +415,14 @@ export class GraphStore {
     return { viewerScopes: effective.viewerScopes, policy: this.getEffectiveAclPolicy() };
   }
 
+  private resolveWriteViewerAccess(opts?: ExpandNodeOptions): ViewerAccessContext {
+    const effective = this.#scopedWriteOptions ?? opts;
+    return {
+      viewerScopes: effective?.viewerScopes,
+      policy: this.getEffectiveAclPolicy(),
+    };
+  }
+
   private initSchema(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -549,7 +558,7 @@ export class GraphStore {
       frozenRender: row.frozen_render ?? null,
       authorId: row.author_id ?? null,
       authority:
-        row.authority && AUTHORITY_RANK[row.authority] !== undefined
+        row.authority && NODE_AUTHORITIES.includes(row.authority as GraphNode["authority"])
           ? (row.authority as GraphNode["authority"])
           : defaultAuthorityForKind(row.kind),
       aclScopes: this.parseJsonArray(row.acl_scopes_json) as string[],
@@ -696,9 +705,24 @@ export class GraphStore {
     return this.ensureGraphExists(graphId);
   }
 
-  deleteGraph(graphId: string): boolean {
-    const res = this.db.prepare("DELETE FROM graphs WHERE id = ?").run(graphId);
-    return Number(res.changes) > 0;
+  deleteGraph(graphId: string, opts?: ExpandNodeOptions): boolean {
+    const viewerAccess = this.resolveWriteViewerAccess(opts);
+    return this.runInTransaction(() => {
+      if (!this.hasGraph(graphId)) {
+        return false;
+      }
+      for (const node of this.listAllNodesRaw(graphId)) {
+        if (!isNodeVisibleToScopes(node, viewerAccess.viewerScopes, viewerAccess.policy)) {
+          throw new ContextGraphError(
+            "Cannot delete graph containing nodes outside caller's visible ACL scopes",
+            "ACL_FORBIDDEN",
+            403,
+          );
+        }
+      }
+      const res = this.db.prepare("DELETE FROM graphs WHERE id = ?").run(graphId);
+      return Number(res.changes) > 0;
+    });
   }
 
   countsSummary(): { graphsCount: number; nodesCount: number; edgesCount: number } {
@@ -745,10 +769,10 @@ export class GraphStore {
     };
   }
 
-  /** Direct lookup retains its legacy behavior unless ACL options are supplied. */
+  /** ACL-checked node lookup; fails closed when caller scopes are omitted. */
   getNode(graphId: string, nodeId: string, opts?: ExpandNodeOptions): GraphNode {
-    if (opts === undefined) return this.getNodeRaw(graphId, nodeId);
-    return this.requireVisibleNodeRaw(graphId, nodeId, opts.viewerScopes);
+    const viewerAccess = this.resolveWriteViewerAccess(opts);
+    return this.requireVisibleNodeRaw(graphId, nodeId, viewerAccess.viewerScopes, viewerAccess.policy);
   }
 
   private requireVisibleNodeRaw(
@@ -1066,30 +1090,54 @@ export class GraphStore {
     internalOpts?: InternalAddNodeOptions,
   ): { node: GraphNode; autoEdges: GraphEdge[]; supersededIds: string[] } {
     if (!NODE_KINDS.includes(input.kind)) {
-      throw new ContextGraphError(`Invalid node kind '${String(input.kind)}'`, "VALIDATION_ERROR", 400);
+      throw new ContextGraphError(
+        `Invalid node 'kind'; expected one of: ${NODE_KINDS.join(", ")}`,
+        "VALIDATION_ERROR",
+        400,
+      );
     }
     if (typeof input.content !== "string" || input.content.trim().length === 0) {
       throw new ContextGraphError("Node 'content' must be a non-empty string", "VALIDATION_ERROR", 400);
     }
     const role = input.role ?? DEFAULT_ROLE_BY_KIND[input.kind];
     if (!MESSAGE_ROLES.includes(role)) {
-      throw new ContextGraphError(`Invalid role '${String(role)}'`, "VALIDATION_ERROR", 400);
+      throw new ContextGraphError(
+        `Invalid 'role'; expected one of: ${MESSAGE_ROLES.join(", ")}`,
+        "VALIDATION_ERROR",
+        400,
+      );
     }
     let kind: NodeKind = input.kind;
     let tier = input.tier ?? DEFAULT_TIER_BY_KIND[input.kind];
     if (!CONTEXT_TIERS.includes(tier)) {
-      throw new ContextGraphError(`Invalid tier '${String(tier)}'`, "VALIDATION_ERROR", 400);
+      throw new ContextGraphError(
+        `Invalid 'tier'; expected one of: ${CONTEXT_TIERS.join(", ")}`,
+        "VALIDATION_ERROR",
+        400,
+      );
     }
     const status = input.status ?? "active";
     if (!NODE_STATUSES.includes(status)) {
-      throw new ContextGraphError(`Invalid status '${String(status)}'`, "VALIDATION_ERROR", 400);
+      throw new ContextGraphError(
+        `Invalid 'status'; expected one of: ${NODE_STATUSES.join(", ")}`,
+        "VALIDATION_ERROR",
+        400,
+      );
     }
     const authority = input.authority ?? (input.authorId ? "agent_proposal" : defaultAuthorityForKind(kind));
-    if (AUTHORITY_RANK[authority] === undefined) {
-      throw new ContextGraphError(`Invalid authority '${String(authority)}'`, "VALIDATION_ERROR", 400);
+    if (!NODE_AUTHORITIES.includes(authority)) {
+      throw new ContextGraphError(
+        `Invalid 'authority'; expected one of: ${NODE_AUTHORITIES.join(", ")}`,
+        "VALIDATION_ERROR",
+        400,
+      );
     }
     if (input.onConflict !== undefined && input.onConflict !== "fork_conflict" && input.onConflict !== "reject") {
-      throw new ContextGraphError(`Invalid onConflict '${String(input.onConflict)}'`, "VALIDATION_ERROR", 400);
+      throw new ContextGraphError(
+        "Invalid 'onConflict'; expected 'fork_conflict' or 'reject'",
+        "VALIDATION_ERROR",
+        400,
+      );
     }
 
     let metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
@@ -1454,90 +1502,119 @@ export class GraphStore {
     );
   }
 
-  updateNode(graphId: string, nodeId: string, patch: UpdateNodePatch): GraphNode {
-    const existing = this.getNodeRaw(graphId, nodeId);
-    validateAllowUntrustedContent(patch.allowUntrustedContent);
-    const guard = assertSafeWriteContent(
-      { content: patch.content, summary: patch.summary, stub: patch.stub, metadata: patch.metadata },
-      { allowUntrustedContent: patch.allowUntrustedContent },
-    );
-    const content = patch.content ?? existing.content;
-    const summary =
-      patch.summary ??
-      (patch.content !== undefined
-        ? deriveSummary(content, existing.kind, existing.resourceKey)
-        : existing.summary);
-    const stub =
-      patch.stub ??
-      (patch.content !== undefined || patch.summary !== undefined
-        ? deriveStub(existing.id, existing.kind, existing.resourceKey, existing.version, summary)
-        : existing.stub);
-    const tier = patch.tier ?? existing.tier;
-    if (!CONTEXT_TIERS.includes(tier)) {
-      throw new ContextGraphError(`Invalid tier '${String(tier)}'`, "VALIDATION_ERROR", 400);
-    }
-    const status = patch.status ?? existing.status;
-    if (!NODE_STATUSES.includes(status)) {
-      throw new ContextGraphError(`Invalid status '${String(status)}'`, "VALIDATION_ERROR", 400);
-    }
-    const scope = patch.scope?.trim() || existing.scope;
-    const salience = patch.salience !== undefined ? clampSalience(patch.salience) : existing.salience;
-    const metadata = { ...existing.metadata, ...patch.metadata };
-    const existingGuard = existing.metadata.securityGuard as Partial<SecurityGuardMetadata> | undefined;
-    if (existingGuard?.untrustedContent === true && existingGuard.injectionDetected === true) {
-      metadata.securityGuard = existingGuard;
-    }
-    if (guard) attachSecurityGuard(metadata, guard);
-    const embedding =
-      patch.content !== undefined || patch.summary !== undefined
-        ? embedText(`${summary}\n${content}`, existing.resourceKey)
-        : existing.embedding;
-
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE nodes
-         SET content = ?, summary = ?, stub = ?,
-             tokens = ?, summary_tokens = ?, stub_tokens = ?,
-             tier = ?, scope = ?, salience = ?, status = ?,
-             embedding_json = ?, metadata_json = ?,
-             valid_to = CASE WHEN ? = 'retracted' THEN COALESCE(valid_to, ?) ELSE valid_to END,
-             invalidated_at = CASE WHEN ? = 'retracted' THEN COALESCE(invalidated_at, ?) ELSE invalidated_at END,
-             updated_at = ?
-         WHERE graph_id = ? AND id = ?`,
-      )
-      .run(
-        content,
-        summary,
-        stub,
-        Math.max(1, countTokens(content)),
-        Math.max(1, countTokens(summary)),
-        Math.max(1, countTokens(stub)),
-        tier,
-        scope,
-        salience,
-        status,
-        JSON.stringify(embedding),
-        JSON.stringify(metadata),
-        status,
-        now,
-        status,
-        now,
-        now,
+  updateNode(
+    graphId: string,
+    nodeId: string,
+    patch: UpdateNodePatch,
+    opts?: ExpandNodeOptions,
+  ): GraphNode {
+    const viewerAccess = this.resolveWriteViewerAccess(opts);
+    return this.runInTransaction(() => {
+      const existing = this.requireVisibleNodeRaw(
         graphId,
         nodeId,
+        viewerAccess.viewerScopes,
+        viewerAccess.policy,
       );
+      validateAllowUntrustedContent(patch.allowUntrustedContent);
+      const guard = assertSafeWriteContent(
+        { content: patch.content, summary: patch.summary, stub: patch.stub, metadata: patch.metadata },
+        { allowUntrustedContent: patch.allowUntrustedContent },
+      );
+      const content = patch.content ?? existing.content;
+      const summary =
+        patch.summary ??
+        (patch.content !== undefined
+          ? deriveSummary(content, existing.kind, existing.resourceKey)
+          : existing.summary);
+      const stub =
+        patch.stub ??
+        (patch.content !== undefined || patch.summary !== undefined
+          ? deriveStub(existing.id, existing.kind, existing.resourceKey, existing.version, summary)
+          : existing.stub);
+      const tier = patch.tier ?? existing.tier;
+      if (!CONTEXT_TIERS.includes(tier)) {
+        throw new ContextGraphError(
+          `Invalid 'tier'; expected one of: ${CONTEXT_TIERS.join(", ")}`,
+          "VALIDATION_ERROR",
+          400,
+        );
+      }
+      const status = patch.status ?? existing.status;
+      if (!NODE_STATUSES.includes(status)) {
+        throw new ContextGraphError(
+          `Invalid 'status'; expected one of: ${NODE_STATUSES.join(", ")}`,
+          "VALIDATION_ERROR",
+          400,
+        );
+      }
+      const scope = patch.scope?.trim() || existing.scope;
+      const salience = patch.salience !== undefined ? clampSalience(patch.salience) : existing.salience;
+      const metadata = { ...existing.metadata, ...patch.metadata };
+      const existingGuard = existing.metadata.securityGuard as Partial<SecurityGuardMetadata> | undefined;
+      if (existingGuard?.untrustedContent === true && existingGuard.injectionDetected === true) {
+        metadata.securityGuard = existingGuard;
+      }
+      if (guard) attachSecurityGuard(metadata, guard);
+      const embedding =
+        patch.content !== undefined || patch.summary !== undefined
+          ? embedText(`${summary}\n${content}`, existing.resourceKey)
+          : existing.embedding;
 
-    this.db.prepare("UPDATE graphs SET updated_at = ? WHERE id = ?").run(now, graphId);
-    return this.getNodeRaw(graphId, nodeId);
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE nodes
+           SET content = ?, summary = ?, stub = ?,
+               tokens = ?, summary_tokens = ?, stub_tokens = ?,
+               tier = ?, scope = ?, salience = ?, status = ?,
+               embedding_json = ?, metadata_json = ?,
+               valid_to = CASE WHEN ? = 'retracted' THEN COALESCE(valid_to, ?) ELSE valid_to END,
+               invalidated_at = CASE WHEN ? = 'retracted' THEN COALESCE(invalidated_at, ?) ELSE invalidated_at END,
+               updated_at = ?
+           WHERE graph_id = ? AND id = ?`,
+        )
+        .run(
+          content,
+          summary,
+          stub,
+          Math.max(1, countTokens(content)),
+          Math.max(1, countTokens(summary)),
+          Math.max(1, countTokens(stub)),
+          tier,
+          scope,
+          salience,
+          status,
+          JSON.stringify(embedding),
+          JSON.stringify(metadata),
+          status,
+          now,
+          status,
+          now,
+          now,
+          graphId,
+          nodeId,
+        );
+
+      this.db.prepare("UPDATE graphs SET updated_at = ? WHERE id = ?").run(now, graphId);
+      return this.requireVisibleNodeRaw(
+        graphId,
+        nodeId,
+        viewerAccess.viewerScopes,
+        viewerAccess.policy,
+      );
+    });
   }
 
-  deleteNode(graphId: string, nodeId: string): boolean {
-    this.ensureGraphExists(graphId);
-    const res = this.db
-      .prepare("DELETE FROM nodes WHERE graph_id = ? AND id = ?")
-      .run(graphId, nodeId);
-    return Number(res.changes) > 0;
+  deleteNode(graphId: string, nodeId: string, opts?: ExpandNodeOptions): boolean {
+    const viewerAccess = this.resolveWriteViewerAccess(opts);
+    return this.runInTransaction(() => {
+      this.requireVisibleNodeRaw(graphId, nodeId, viewerAccess.viewerScopes, viewerAccess.policy);
+      const res = this.db
+        .prepare("DELETE FROM nodes WHERE graph_id = ? AND id = ?")
+        .run(graphId, nodeId);
+      return Number(res.changes) > 0;
+    });
   }
 
   /**
@@ -1573,7 +1650,11 @@ export class GraphStore {
     edgeAccess?: ViewerAccessContext,
   ): GraphEdge {
     if (!EDGE_KINDS.includes(input.kind)) {
-      throw new ContextGraphError(`Invalid edge kind '${String(input.kind)}'`, "VALIDATION_ERROR", 400);
+      throw new ContextGraphError(
+        `Invalid edge 'kind'; expected one of: ${EDGE_KINDS.join(", ")}`,
+        "VALIDATION_ERROR",
+        400,
+      );
     }
 
     const srcRow = this.db
@@ -1682,7 +1763,7 @@ export class GraphStore {
 
   addEdge(graphId: string, input: AddEdgeInput, opts?: ExpandNodeOptions): GraphEdge {
     this.ensureGraphExists(graphId);
-    const viewerAccess = this.getWriteViewerAccess(opts);
+    const viewerAccess = this.resolveWriteViewerAccess(opts);
     return this.runInTransaction(() => this.addEdgeInternal(graphId, input, viewerAccess));
   }
 
@@ -1697,10 +1778,9 @@ export class GraphStore {
     this.ensureGraphExists(graphId);
     const { allowUntrustedContent } = input;
     validateAllowUntrustedContent(allowUntrustedContent);
-    const policy = this.getEffectiveAclPolicy();
-    const viewerAccess = this.getWriteViewerAccess(opts);
+    const viewerAccess = this.resolveWriteViewerAccess(opts);
+    const policy = viewerAccess.policy;
     const isNodeVisible = (node: Pick<GraphNode, "aclScopes">): boolean =>
-      viewerAccess === undefined ||
       isNodeVisibleToScopes(node, viewerAccess.viewerScopes, viewerAccess.policy);
     return this.runInTransaction(() => {
       const turn =
@@ -1719,9 +1799,7 @@ export class GraphStore {
         this.addNodeInternal(
           graphId,
           { ...node, allowUntrustedContent },
-          viewerAccess
-            ? { ...internalOpts, viewerAccess, enforceEdgeVisibility: true }
-            : internalOpts,
+          { ...internalOpts, viewerAccess, enforceEdgeVisibility: true },
         );
 
       const recordAdded = (res: { node: GraphNode; autoEdges: GraphEdge[]; supersededIds: string[] }) => {
@@ -2246,9 +2324,7 @@ export class GraphStore {
 
       const now = new Date().toISOString();
       for (const retractId of input.retractNodeIds ?? []) {
-        if (viewerAccess) {
-          this.requireVisibleNodeRaw(graphId, retractId, viewerAccess.viewerScopes, viewerAccess.policy);
-        }
+        this.requireVisibleNodeRaw(graphId, retractId, viewerAccess.viewerScopes, viewerAccess.policy);
         const res = this.db
           .prepare(
             "UPDATE nodes SET status = 'retracted', valid_to = COALESCE(valid_to, ?), invalidated_at = COALESCE(invalidated_at, ?), updated_at = ? WHERE graph_id = ? AND id = ? AND status != 'retracted'",
@@ -2266,10 +2342,7 @@ export class GraphStore {
           )
           .all(graphId, retractScope) as Array<{ id: string; acl_scopes_json?: string | null }>;
         for (const r of rows) {
-          if (
-            viewerAccess &&
-            !isNodeVisible({ aclScopes: this.parseJsonArray(r.acl_scopes_json) as string[] })
-          ) {
+          if (!isNodeVisible({ aclScopes: this.parseJsonArray(r.acl_scopes_json) as string[] })) {
             continue;
           }
           this.db
@@ -2296,9 +2369,20 @@ export class GraphStore {
     opts?: ExpandNodeOptions,
   ): ResolveConflictResult {
     this.ensureGraphExists(graphId);
+    const viewerAccess = this.resolveWriteViewerAccess(opts);
     return this.runInTransaction(() => {
-      const winner = this.getNode(graphId, input.winnerNodeId, opts);
-      const loser = this.getNode(graphId, input.loserNodeId, opts);
+      const winner = this.requireVisibleNodeRaw(
+        graphId,
+        input.winnerNodeId,
+        viewerAccess.viewerScopes,
+        viewerAccess.policy,
+      );
+      const loser = this.requireVisibleNodeRaw(
+        graphId,
+        input.loserNodeId,
+        viewerAccess.viewerScopes,
+        viewerAccess.policy,
+      );
       if (winner.id === loser.id) {
         throw new ContextGraphError("Conflict winner and loser must differ", "VALIDATION_ERROR", 400);
       }
@@ -2307,19 +2391,33 @@ export class GraphStore {
         `UPDATE nodes SET status = 'superseded', superseded_by = ?, valid_to = ?,
          invalidated_at = ?, updated_at = ? WHERE graph_id = ? AND id = ?`,
       ).run(winner.id, now, now, now, graphId, loser.id);
-      const edge = this.addEdgeInternal(graphId, {
-        sourceId: winner.id,
-        targetId: loser.id,
-        kind: "supersedes",
-        metadata: { reason: "conflict_resolution", resolvedAt: now },
-      });
+      const edge = this.addEdgeInternal(
+        graphId,
+        {
+          sourceId: winner.id,
+          targetId: loser.id,
+          kind: "supersedes",
+          metadata: { reason: "conflict_resolution", resolvedAt: now },
+        },
+        viewerAccess,
+      );
       this.db.prepare(
         `DELETE FROM edges WHERE graph_id = ? AND kind = 'conflicts_with'
          AND ((source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?))`,
       ).run(graphId, winner.id, loser.id, loser.id, winner.id);
       return {
-        winner: this.getNode(graphId, winner.id, opts),
-        loser: this.getNode(graphId, loser.id, opts),
+        winner: this.requireVisibleNodeRaw(
+          graphId,
+          winner.id,
+          viewerAccess.viewerScopes,
+          viewerAccess.policy,
+        ),
+        loser: this.requireVisibleNodeRaw(
+          graphId,
+          loser.id,
+          viewerAccess.viewerScopes,
+          viewerAccess.policy,
+        ),
         supersedesEdge: edge,
       };
     });

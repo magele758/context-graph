@@ -427,7 +427,7 @@ function validateEvidenceRefs(raw: unknown): EvidenceRef[] {
       throw invalid("Each evidenceRefs item must be an object");
     }
     if (typeof item.kind !== "string" || !(EVIDENCE_REF_KINDS as readonly string[]).includes(item.kind)) {
-      throw invalid(`Invalid evidenceRefs.kind '${String(item.kind)}'`);
+      throw invalid(`Invalid 'evidenceRefs.kind'; expected one of: ${EVIDENCE_REF_KINDS.join(", ")}`);
     }
     const parsed: EvidenceRef = {
       kind: item.kind as EvidenceRef["kind"],
@@ -789,10 +789,9 @@ export class ContextGraphMcpSession {
         const winnerNodeId = requireNonEmptyString(args.winnerNodeId, "winnerNodeId");
         const loserNodeId = requireNonEmptyString(args.loserNodeId, "loserNodeId");
         const viewerScopes = viewerScopesArg(args.viewerScopes);
-        const res = this.store.resolveConflict(
-          graphId,
-          { winnerNodeId, loserNodeId },
-          { viewerScopes },
+        const opts = { viewerScopes };
+        const res = this.store.runWithScopedWrites(opts, () =>
+          this.store.resolveConflict(graphId, { winnerNodeId, loserNodeId }, opts),
         );
         return {
           ok: true,

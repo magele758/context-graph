@@ -4,11 +4,19 @@ import {
   ConflictError,
   ContextGraphError,
   GraphStore,
+  NotFoundError,
   ingestToolArtifacts,
   isNodeVisibleToScopes,
   validateIngestArtifactsOptions,
   type AddNodeInput,
+  type ContextTier,
+  type EdgeKind,
+  type ExpandNodeOptions,
   type GraphNode,
+  type MessageRole,
+  type NodeAuthority,
+  type NodeKind,
+  type NodeStatus,
   type ToolTrajectoryEvent,
 } from "./index.ts";
 
@@ -936,6 +944,681 @@ describe("Context Graph store hardening", () => {
       ]) {
         assertWriteRejected(() => store.addNode(graph.id, { ...base, ...invalid }), "VALIDATION_ERROR");
       }
+    } finally {
+      store.close();
+    }
+  });
+
+  const NORMAL_ACL = {
+    privateScopes: ["personal:private"],
+    denyScopes: [],
+    strictCodingAgentMode: false,
+  } as const;
+  const STRICT_ACL = {
+    privateScopes: ["personal:private"],
+    denyScopes: [],
+    strictCodingAgentMode: true,
+  } as const;
+  const STRICT_DENIED_OPTS: ReadonlyArray<ExpandNodeOptions | undefined> = [
+    undefined,
+    { viewerScopes: ["personal:private"] },
+    { viewerScopes: ["*"] },
+  ];
+
+  function assertNotFound(action: () => unknown): void {
+    assert.throws(action, (error: unknown) => {
+      assert.ok(error instanceof NotFoundError);
+      assert.equal(error.code, "NOT_FOUND");
+      assert.equal(error.statusCode, 404);
+      return true;
+    });
+  }
+
+  function assertAclForbidden(
+    action: () => unknown,
+    forbiddenTokens: readonly string[] = [],
+  ): void {
+    assert.throws(action, (error: unknown) => {
+      assert.ok(error instanceof ContextGraphError);
+      assert.equal(error.code, "ACL_FORBIDDEN");
+      assert.equal(error.statusCode, 403);
+      assert.ok(!/\d/.test(error.message), `ACL_FORBIDDEN message should not leak counts: ${error.message}`);
+      const surfaces = [error.message, String(error), JSON.stringify(error)];
+      for (const surface of surfaces) {
+        for (const token of forbiddenTokens) {
+          assert.ok(!surface.includes(token), `ACL_FORBIDDEN leaked "${token}": ${surface}`);
+        }
+      }
+      return true;
+    });
+  }
+
+  it("fails closed on default getNode for private nodes across default and strict modes", () => {
+    const defaultStore = new GraphStore(":memory:");
+    const normalStore = new GraphStore(":memory:", { aclPolicy: NORMAL_ACL });
+    const strictStore = new GraphStore(":memory:", { aclPolicy: STRICT_ACL });
+    try {
+      const defGraph = defaultStore.createGraph({ name: "getNode default ctor" });
+      const defPriv = defaultStore.addNode(defGraph.id, {
+        id: "def-priv",
+        kind: "fact",
+        content: "Default store private note",
+        aclScopes: ["personal:private"],
+      });
+      assertNotFound(() => defaultStore.getNode(defGraph.id, defPriv.id));
+      assert.deepEqual(defaultStore.getNodeRaw(defGraph.id, defPriv.id), defPriv);
+
+      const gNorm = normalStore.createGraph({ name: "getNode normal" });
+      const pubNorm = normalStore.addNode(gNorm.id, {
+        id: "pub-node",
+        kind: "fact",
+        content: "Public fact",
+      });
+      const teamNorm = normalStore.addNode(gNorm.id, {
+        id: "team-node",
+        kind: "fact",
+        content: "Non-private scoped fact",
+        aclScopes: ["team:core"],
+      });
+      const privNorm = normalStore.addNode(gNorm.id, {
+        id: "priv-node",
+        kind: "fact",
+        content: "Personal secret fact",
+        aclScopes: ["personal:private"],
+      });
+
+      assertNotFound(() => normalStore.getNode(gNorm.id, privNorm.id));
+      assert.deepEqual(normalStore.getNodeRaw(gNorm.id, privNorm.id), privNorm);
+      assert.deepEqual(
+        normalStore.getNode(gNorm.id, privNorm.id, { viewerScopes: ["personal:private"] }),
+        privNorm,
+      );
+      assert.deepEqual(normalStore.getNode(gNorm.id, pubNorm.id), pubNorm);
+      assert.deepEqual(normalStore.getNode(gNorm.id, teamNorm.id), teamNorm);
+
+      const gStrict = strictStore.createGraph({ name: "getNode strict" });
+      const pubStrict = strictStore.addNode(gStrict.id, {
+        id: "pub-strict",
+        kind: "fact",
+        content: "Public fact in strict mode",
+      });
+      const teamStrict = strictStore.addNode(gStrict.id, {
+        id: "team-strict",
+        kind: "fact",
+        content: "Team fact in strict mode",
+        aclScopes: ["team:core"],
+      });
+      const privStrict = strictStore.addNode(gStrict.id, {
+        id: "priv-strict",
+        kind: "fact",
+        content: "Personal secret in strict mode",
+        aclScopes: ["personal:private"],
+      });
+
+      for (const opts of STRICT_DENIED_OPTS) {
+        assertNotFound(() =>
+          opts === undefined
+            ? strictStore.getNode(gStrict.id, privStrict.id)
+            : strictStore.getNode(gStrict.id, privStrict.id, opts),
+        );
+      }
+      assert.deepEqual(strictStore.getNodeRaw(gStrict.id, privStrict.id), privStrict);
+      assert.deepEqual(strictStore.getNode(gStrict.id, pubStrict.id), pubStrict);
+      assert.deepEqual(strictStore.getNode(gStrict.id, teamStrict.id), teamStrict);
+    } finally {
+      defaultStore.close();
+      normalStore.close();
+      strictStore.close();
+    }
+  });
+
+  it("fails closed on default updateNode for private nodes across default and strict modes", () => {
+    const normalStore = new GraphStore(":memory:", { aclPolicy: NORMAL_ACL });
+    const strictStore = new GraphStore(":memory:", { aclPolicy: STRICT_ACL });
+    try {
+      const gNorm = normalStore.createGraph({ name: "updateNode normal" });
+      const privNorm = normalStore.addNode(gNorm.id, {
+        id: "priv-upd-norm",
+        kind: "fact",
+        content: "Original private content",
+        aclScopes: ["personal:private"],
+      });
+
+      assertNotFound(() => normalStore.updateNode(gNorm.id, privNorm.id, { content: "tampered" }));
+      assert.deepEqual(normalStore.getNodeRaw(gNorm.id, privNorm.id), privNorm);
+
+      const updated = normalStore.updateNode(
+        gNorm.id,
+        privNorm.id,
+        { content: "Authorized private update" },
+        { viewerScopes: ["personal:private"] },
+      );
+      assert.equal(updated.content, "Authorized private update");
+      assert.equal(normalStore.getNodeRaw(gNorm.id, privNorm.id).content, "Authorized private update");
+
+      const gStrict = strictStore.createGraph({ name: "updateNode strict" });
+      const privStrict = strictStore.addNode(gStrict.id, {
+        id: "priv-upd-strict",
+        kind: "fact",
+        content: "Strict private content",
+        aclScopes: ["personal:private"],
+      });
+
+      for (const opts of STRICT_DENIED_OPTS) {
+        assertNotFound(() =>
+          opts === undefined
+            ? strictStore.updateNode(gStrict.id, privStrict.id, { content: "tampered" })
+            : strictStore.updateNode(gStrict.id, privStrict.id, { content: "tampered" }, opts),
+        );
+        assert.deepEqual(strictStore.getNodeRaw(gStrict.id, privStrict.id), privStrict);
+      }
+    } finally {
+      normalStore.close();
+      strictStore.close();
+    }
+  });
+
+  it("fails closed on default deleteNode for private nodes across default and strict modes", () => {
+    const normalStore = new GraphStore(":memory:", { aclPolicy: NORMAL_ACL });
+    const strictStore = new GraphStore(":memory:", { aclPolicy: STRICT_ACL });
+    try {
+      const gNorm = normalStore.createGraph({ name: "deleteNode normal" });
+      const privNorm = normalStore.addNode(gNorm.id, {
+        id: "priv-del-norm",
+        kind: "fact",
+        content: "Private node to protect",
+        aclScopes: ["personal:private"],
+      });
+
+      assertNotFound(() => normalStore.deleteNode(gNorm.id, privNorm.id));
+      assert.deepEqual(normalStore.getNodeRaw(gNorm.id, privNorm.id), privNorm);
+
+      assert.equal(
+        normalStore.deleteNode(gNorm.id, privNorm.id, { viewerScopes: ["personal:private"] }),
+        true,
+      );
+      assertNotFound(() => normalStore.getNodeRaw(gNorm.id, privNorm.id));
+
+      const gStrict = strictStore.createGraph({ name: "deleteNode strict" });
+      const privStrict = strictStore.addNode(gStrict.id, {
+        id: "priv-del-strict",
+        kind: "fact",
+        content: "Strict private node",
+        aclScopes: ["personal:private"],
+      });
+
+      for (const opts of STRICT_DENIED_OPTS) {
+        assertNotFound(() =>
+          opts === undefined
+            ? strictStore.deleteNode(gStrict.id, privStrict.id)
+            : strictStore.deleteNode(gStrict.id, privStrict.id, opts),
+        );
+        assert.deepEqual(strictStore.getNodeRaw(gStrict.id, privStrict.id), privStrict);
+      }
+    } finally {
+      normalStore.close();
+      strictStore.close();
+    }
+  });
+
+  it("fails closed on default addEdge when either endpoint is private across default and strict modes", () => {
+    const normalStore = new GraphStore(":memory:", { aclPolicy: NORMAL_ACL });
+    const strictStore = new GraphStore(":memory:", { aclPolicy: STRICT_ACL });
+    try {
+      const gNorm = normalStore.createGraph({ name: "addEdge normal" });
+      const pub1 = normalStore.addNode(gNorm.id, { id: "pub-1", kind: "fact", content: "Public 1" });
+      const pub2 = normalStore.addNode(gNorm.id, { id: "pub-2", kind: "fact", content: "Public 2" });
+      const privNorm = normalStore.addNode(gNorm.id, {
+        id: "priv-edge-norm",
+        kind: "fact",
+        content: "Private endpoint",
+        aclScopes: ["personal:private"],
+      });
+
+      assertNotFound(() =>
+        normalStore.addEdge(gNorm.id, { sourceId: pub1.id, targetId: privNorm.id, kind: "depends_on" }),
+      );
+      assertNotFound(() =>
+        normalStore.addEdge(gNorm.id, { sourceId: privNorm.id, targetId: pub1.id, kind: "depends_on" }),
+      );
+      assert.deepEqual(normalStore.listAllEdgesRaw(gNorm.id), []);
+
+      const grantedIn = normalStore.addEdge(
+        gNorm.id,
+        { sourceId: pub1.id, targetId: privNorm.id, kind: "depends_on" },
+        { viewerScopes: ["personal:private"] },
+      );
+      const grantedOut = normalStore.addEdge(
+        gNorm.id,
+        { sourceId: privNorm.id, targetId: pub2.id, kind: "depends_on" },
+        { viewerScopes: ["personal:private"] },
+      );
+      assert.equal(grantedIn.targetId, privNorm.id);
+      assert.equal(grantedOut.sourceId, privNorm.id);
+      assert.equal(normalStore.listAllEdgesRaw(gNorm.id).length, 2);
+
+      const gStrict = strictStore.createGraph({ name: "addEdge strict" });
+      const pubStrict = strictStore.addNode(gStrict.id, { id: "pub-strict", kind: "fact", content: "Public" });
+      const privStrict = strictStore.addNode(gStrict.id, {
+        id: "priv-edge-strict",
+        kind: "fact",
+        content: "Strict private endpoint",
+        aclScopes: ["personal:private"],
+      });
+
+      for (const opts of STRICT_DENIED_OPTS) {
+        assertNotFound(() =>
+          opts === undefined
+            ? strictStore.addEdge(gStrict.id, { sourceId: pubStrict.id, targetId: privStrict.id, kind: "depends_on" })
+            : strictStore.addEdge(
+                gStrict.id,
+                { sourceId: pubStrict.id, targetId: privStrict.id, kind: "depends_on" },
+                opts,
+              ),
+        );
+        assertNotFound(() =>
+          opts === undefined
+            ? strictStore.addEdge(gStrict.id, { sourceId: privStrict.id, targetId: pubStrict.id, kind: "depends_on" })
+            : strictStore.addEdge(
+                gStrict.id,
+                { sourceId: privStrict.id, targetId: pubStrict.id, kind: "depends_on" },
+                opts,
+              ),
+        );
+      }
+      assert.deepEqual(strictStore.listAllEdgesRaw(gStrict.id), []);
+    } finally {
+      normalStore.close();
+      strictStore.close();
+    }
+  });
+
+  it("fails closed on default ingestTurn operations targeting private nodes across default and strict modes", () => {
+    const normalStore = new GraphStore(":memory:", { aclPolicy: NORMAL_ACL });
+    const strictStore = new GraphStore(":memory:", { aclPolicy: STRICT_ACL });
+    try {
+      const verifyDeniedIngest = (
+        store: GraphStore,
+        label: string,
+        opts: ExpandNodeOptions | undefined,
+      ) => {
+        const g = store.createGraph({ name: `ingestTurn ${label}` });
+        const priv = store.addNode(g.id, {
+          id: "priv-turn-node",
+          kind: "fact",
+          scope: "priv-scope",
+          content: "Confidential scope item",
+          aclScopes: ["personal:private"],
+        });
+        const pubScoped = store.addNode(g.id, {
+          id: "pub-turn-node",
+          kind: "fact",
+          scope: "priv-scope",
+          content: "Visible scope item",
+        });
+        const privDirective = store.addNode(g.id, {
+          id: "priv-turn-directive",
+          kind: "constraint",
+          role: "user",
+          tier: "pinned_prefix",
+          content: "切换到任务 Helios；目标：筹备私人行程；约束：负责人为 Clara。仅回复收到。",
+          aclScopes: ["personal:private"],
+        });
+
+        const invokeIngest = (input: Parameters<GraphStore["ingestTurn"]>[1]) =>
+          opts === undefined ? store.ingestTurn(g.id, input) : store.ingestTurn(g.id, input, opts);
+
+        // 1. retractNodeIds fails atomically and rolls back facts from the same turn.
+        const beforeRetract = store.getRawGraphSnapshot(g.id);
+        assertNotFound(() =>
+          invokeIngest({
+            facts: [{ id: "rollback-fact", content: "Fact that must roll back" }],
+            retractNodeIds: [priv.id],
+          }),
+        );
+        assert.equal(store.getNodeRaw(g.id, priv.id).status, "active");
+        assert.deepEqual(store.getRawGraphSnapshot(g.id), beforeRetract);
+
+        // 2. summaries referencing privId fail atomically.
+        const beforeSummary = store.getRawGraphSnapshot(g.id);
+        assertNotFound(() =>
+          invokeIngest({
+            facts: [{ id: "rollback-summary-fact", content: "Rollback with summary" }],
+            summaries: [{ id: "bad-summary", content: "Attempts to summarize private node", targetNodeIds: [priv.id] }],
+          }),
+        );
+        assert.deepEqual(store.getRawGraphSnapshot(g.id), beforeSummary);
+
+        // 3. dependsOn referencing privId fails atomically.
+        const beforeDepends = store.getRawGraphSnapshot(g.id);
+        assertNotFound(() =>
+          invokeIngest({
+            facts: [{ id: "dep-fact", content: "Depends on private node", dependsOn: [priv.id] }],
+          }),
+        );
+        assert.deepEqual(store.getRawGraphSnapshot(g.id), beforeDepends);
+
+        // 4. Conversational correction cannot auto-correct or supersede the private directive.
+        const corrTurn = invokeIngest({
+          userMessage: "把“负责人为 Clara”改为“负责人为 Evelyn”。仅回复收到。",
+        });
+        assert.deepEqual(store.getNodeRaw(g.id, privDirective.id), privDirective);
+        assert.ok(!corrTurn.supersededNodeIds.includes(privDirective.id));
+        const corrSerialized = JSON.stringify(corrTurn);
+        assert.ok(!corrSerialized.includes("筹备私人行程"));
+        assert.ok(!corrSerialized.includes(privDirective.id));
+
+        // 5. retractScopes retracts visible nodes in that scope without touching private nodes.
+        const scopeTurn = invokeIngest({ retractScopes: ["priv-scope"] });
+        assert.ok(scopeTurn.retractedNodeIds.includes(pubScoped.id));
+        assert.ok(!scopeTurn.retractedNodeIds.includes(priv.id));
+        assert.equal(store.getNodeRaw(g.id, pubScoped.id).status, "retracted");
+        assert.equal(store.getNodeRaw(g.id, priv.id).status, "active");
+      };
+
+      verifyDeniedIngest(normalStore, "normal-omitted", undefined);
+      for (const [idx, opts] of STRICT_DENIED_OPTS.entries()) {
+        verifyDeniedIngest(strictStore, `strict-${idx}`, opts);
+      }
+
+      // Normal mode with explicit private grant can operate on private nodes.
+      const gGrant = normalStore.createGraph({ name: "ingestTurn normal granted" });
+      const privGranted = normalStore.addNode(gGrant.id, {
+        id: "priv-granted",
+        kind: "fact",
+        scope: "priv-scope",
+        content: "Private node accessible with grant",
+        aclScopes: ["personal:private"],
+      });
+      const privScopeGranted = normalStore.addNode(gGrant.id, {
+        id: "priv-scope-granted",
+        kind: "fact",
+        scope: "priv-scope-2",
+        content: "Private scoped node for retractScopes",
+        aclScopes: ["personal:private"],
+      });
+      const privDirGranted = normalStore.addNode(gGrant.id, {
+        id: "priv-dir-granted",
+        kind: "constraint",
+        role: "user",
+        tier: "pinned_prefix",
+        content: "切换到任务 Helios；目标：筹备私人行程；约束：负责人为 Clara。仅回复收到。",
+        aclScopes: ["personal:private"],
+      });
+      const grant = { viewerScopes: ["personal:private"] };
+      const okTurn = normalStore.ingestTurn(
+        gGrant.id,
+        {
+          userMessage: "把“负责人为 Clara”改为“负责人为 Evelyn”。仅回复收到。",
+          facts: [{ id: "dep-ok", content: "Authorized dependency", dependsOn: [privGranted.id] }],
+          summaries: [{ id: "sum-ok", content: "Authorized summary", targetNodeIds: [privGranted.id] }],
+          retractNodeIds: [privGranted.id],
+          retractScopes: ["priv-scope-2"],
+        },
+        grant,
+      );
+      assert.ok(okTurn.retractedNodeIds.includes(privGranted.id));
+      assert.ok(okTurn.retractedNodeIds.includes(privScopeGranted.id));
+      assert.ok(okTurn.supersededNodeIds.includes(privDirGranted.id));
+      assert.equal(normalStore.getNodeRaw(gGrant.id, privGranted.id).status, "retracted");
+      assert.equal(normalStore.getNodeRaw(gGrant.id, privScopeGranted.id).status, "retracted");
+      assert.equal(normalStore.getNodeRaw(gGrant.id, privDirGranted.id).status, "superseded");
+    } finally {
+      normalStore.close();
+      strictStore.close();
+    }
+  });
+
+  it("fails closed on default resolveConflict when winner or loser is private across default and strict modes", () => {
+    const normalStore = new GraphStore(":memory:", { aclPolicy: NORMAL_ACL });
+    const strictStore = new GraphStore(":memory:", { aclPolicy: STRICT_ACL });
+    try {
+      const gNorm = normalStore.createGraph({ name: "resolveConflict normal" });
+      const pub1 = normalStore.addNode(gNorm.id, { id: "pub-c1", kind: "decision", content: "Public choice 1" });
+      const priv1 = normalStore.addNode(gNorm.id, {
+        id: "priv-c1",
+        kind: "decision",
+        content: "Private choice 1",
+        aclScopes: ["personal:private"],
+        conflictsWith: [pub1.id],
+      });
+      const pub2 = normalStore.addNode(gNorm.id, { id: "pub-c2", kind: "decision", content: "Public choice 2" });
+      const priv2 = normalStore.addNode(gNorm.id, {
+        id: "priv-c2",
+        kind: "decision",
+        content: "Private choice 2",
+        aclScopes: ["personal:private"],
+        conflictsWith: [pub2.id],
+      });
+
+      const beforeNorm = normalStore.getRawGraphSnapshot(gNorm.id);
+      assertNotFound(() => normalStore.resolveConflict(gNorm.id, { winnerNodeId: pub1.id, loserNodeId: priv1.id }));
+      assertNotFound(() => normalStore.resolveConflict(gNorm.id, { winnerNodeId: priv1.id, loserNodeId: pub1.id }));
+      assert.deepEqual(normalStore.getRawGraphSnapshot(gNorm.id), beforeNorm);
+
+      const grant = { viewerScopes: ["personal:private"] };
+      const resPubWins = normalStore.resolveConflict(
+        gNorm.id,
+        { winnerNodeId: pub1.id, loserNodeId: priv1.id },
+        grant,
+      );
+      assert.equal(resPubWins.loser.status, "superseded");
+      assert.equal(resPubWins.loser.supersededBy, pub1.id);
+
+      const resPrivWins = normalStore.resolveConflict(
+        gNorm.id,
+        { winnerNodeId: priv2.id, loserNodeId: pub2.id },
+        grant,
+      );
+      assert.equal(resPrivWins.loser.status, "superseded");
+      assert.equal(resPrivWins.loser.supersededBy, priv2.id);
+      assert.equal(normalStore.listAllEdgesRaw(gNorm.id, { kind: "conflicts_with" }).length, 0);
+
+      const gStrict = strictStore.createGraph({ name: "resolveConflict strict" });
+      const pubStrict = strictStore.addNode(gStrict.id, { id: "pub-cs", kind: "decision", content: "Public strict" });
+      const privStrict = strictStore.addNode(gStrict.id, {
+        id: "priv-cs",
+        kind: "decision",
+        content: "Private strict",
+        aclScopes: ["personal:private"],
+        conflictsWith: [pubStrict.id],
+      });
+      const beforeStrict = strictStore.getRawGraphSnapshot(gStrict.id);
+
+      for (const opts of STRICT_DENIED_OPTS) {
+        assertNotFound(() =>
+          opts === undefined
+            ? strictStore.resolveConflict(gStrict.id, { winnerNodeId: pubStrict.id, loserNodeId: privStrict.id })
+            : strictStore.resolveConflict(gStrict.id, { winnerNodeId: pubStrict.id, loserNodeId: privStrict.id }, opts),
+        );
+        assertNotFound(() =>
+          opts === undefined
+            ? strictStore.resolveConflict(gStrict.id, { winnerNodeId: privStrict.id, loserNodeId: pubStrict.id })
+            : strictStore.resolveConflict(gStrict.id, { winnerNodeId: privStrict.id, loserNodeId: pubStrict.id }, opts),
+        );
+      }
+      assert.deepEqual(strictStore.getRawGraphSnapshot(gStrict.id), beforeStrict);
+    } finally {
+      normalStore.close();
+      strictStore.close();
+    }
+  });
+
+  it("enforces ACL guard on deleteGraph without leaking hidden node metadata or counts", () => {
+    const normalStore = new GraphStore(":memory:", { aclPolicy: NORMAL_ACL });
+    const strictStore = new GraphStore(":memory:", { aclPolicy: STRICT_ACL });
+    try {
+      // Missing graph returns false.
+      assert.equal(normalStore.deleteGraph("does-not-exist"), false);
+      assert.equal(strictStore.deleteGraph("does-not-exist"), false);
+
+      // Public graph deletes cleanly.
+      const pubGraph = normalStore.createGraph({ name: "Public deletable graph" });
+      normalStore.addNode(pubGraph.id, { id: "pub-only", kind: "fact", content: "Public data" });
+      assert.equal(normalStore.deleteGraph(pubGraph.id), true);
+      assert.equal(normalStore.hasGraph(pubGraph.id), false);
+
+      // Graph with personal:private nodes refuses deletion when opts omitted.
+      const privGraph = normalStore.createGraph({ name: "Private guarded graph" });
+      const priv1 = normalStore.addNode(privGraph.id, {
+        id: "priv-secret-id-8841",
+        kind: "fact",
+        content: "Confidential personal diary entry Alpha992",
+        aclScopes: ["personal:private"],
+      });
+      normalStore.addNode(privGraph.id, {
+        id: "priv-secret-id-8842",
+        kind: "fact",
+        content: "Confidential personal diary entry Beta993",
+        aclScopes: ["personal:private"],
+      });
+      const privBefore = normalStore.getRawGraphSnapshot(privGraph.id);
+
+      assertAclForbidden(
+        () => normalStore.deleteGraph(privGraph.id),
+        [priv1.id, priv1.content, "personal:private"],
+      );
+      assert.equal(normalStore.hasGraph(privGraph.id), true);
+      assert.deepEqual(normalStore.getRawGraphSnapshot(privGraph.id), privBefore);
+
+      // Graph with team:secret node refuses deletion under narrower team:core viewerScopes.
+      const teamGraph = normalStore.createGraph({ name: "Team secret graph" });
+      const teamSecret = normalStore.addNode(teamGraph.id, {
+        id: "team-secret-node-771",
+        kind: "fact",
+        content: "Unannounced launch roadmap Omega",
+        aclScopes: ["team:secret"],
+      });
+      const teamBefore = normalStore.getRawGraphSnapshot(teamGraph.id);
+
+      assertAclForbidden(
+        () => normalStore.deleteGraph(teamGraph.id, { viewerScopes: ["team:core"] }),
+        [teamSecret.id, teamSecret.content, "team:secret"],
+      );
+      assert.equal(normalStore.hasGraph(teamGraph.id), true);
+      assert.deepEqual(normalStore.getRawGraphSnapshot(teamGraph.id), teamBefore);
+
+      // Normal mode succeeds when caller holds personal:private grant.
+      assert.equal(normalStore.deleteGraph(privGraph.id, { viewerScopes: ["personal:private"] }), true);
+      assert.equal(normalStore.hasGraph(privGraph.id), false);
+
+      // Strict mode refuses deletion even with personal:private or wildcard grants.
+      const strictGraph = strictStore.createGraph({ name: "Strict private graph" });
+      const strictPriv = strictStore.addNode(strictGraph.id, {
+        id: "strict-priv-id-551",
+        kind: "fact",
+        content: "Strict private vault payload Zeta",
+        aclScopes: ["personal:private"],
+      });
+      const strictBefore = strictStore.getRawGraphSnapshot(strictGraph.id);
+
+      for (const opts of STRICT_DENIED_OPTS) {
+        assertAclForbidden(
+          () => (opts === undefined ? strictStore.deleteGraph(strictGraph.id) : strictStore.deleteGraph(strictGraph.id, opts)),
+          [strictPriv.id, strictPriv.content, "personal:private"],
+        );
+        assert.equal(strictStore.hasGraph(strictGraph.id), true);
+        assert.deepEqual(strictStore.getRawGraphSnapshot(strictGraph.id), strictBefore);
+      }
+    } finally {
+      normalStore.close();
+      strictStore.close();
+    }
+  });
+
+  it("never echoes rejected enum values in GraphStore validation errors", () => {
+    const store = new GraphStore(":memory:");
+    const SECRET_PREFIX = ["sk", "ant", "api03"].join("-");
+    const SECRET_TOKEN = `${SECRET_PREFIX}-StoreNoEchoSecretValue1234567890`;
+    const SECRET_FRAGMENTS = [
+      SECRET_TOKEN,
+      SECRET_PREFIX,
+      "StoreNoEchoSecretValue",
+      "NoEchoSecret",
+      "1234567890",
+    ] as const;
+
+    const assertValidationNoEcho = (action: () => unknown): void => {
+      assert.throws(action, (error: unknown) => {
+        assert.ok(error instanceof ContextGraphError);
+        assert.equal(error.code, "VALIDATION_ERROR");
+        assert.equal(error.statusCode, 400);
+        const surfaces = [error.message, String(error), JSON.stringify(error)];
+        for (const surface of surfaces) {
+          for (const fragment of SECRET_FRAGMENTS) {
+            assert.ok(!surface.includes(fragment), `Validation error echoed "${fragment}": ${surface}`);
+          }
+        }
+        return true;
+      });
+    };
+
+    try {
+      const graph = store.createGraph({ name: "Validation zero-echo" });
+      const nodeA = store.addNode(graph.id, { id: "valid-a", kind: "fact", content: "Valid node A" });
+      const nodeB = store.addNode(graph.id, { id: "valid-b", kind: "fact", content: "Valid node B" });
+      const before = store.getRawGraphSnapshot(graph.id);
+
+      assertValidationNoEcho(() =>
+        store.addNode(graph.id, {
+          kind: SECRET_TOKEN as unknown as NodeKind,
+          content: "Body",
+        }),
+      );
+      assertValidationNoEcho(() =>
+        store.addNode(graph.id, {
+          kind: "fact",
+          role: SECRET_TOKEN as unknown as MessageRole,
+          content: "Body",
+        }),
+      );
+      assertValidationNoEcho(() =>
+        store.addNode(graph.id, {
+          kind: "fact",
+          tier: SECRET_TOKEN as unknown as ContextTier,
+          content: "Body",
+        }),
+      );
+      assertValidationNoEcho(() =>
+        store.addNode(graph.id, {
+          kind: "fact",
+          status: SECRET_TOKEN as unknown as NodeStatus,
+          content: "Body",
+        }),
+      );
+      assertValidationNoEcho(() =>
+        store.addNode(graph.id, {
+          kind: "fact",
+          authority: SECRET_TOKEN as unknown as NodeAuthority,
+          content: "Body",
+        }),
+      );
+      assertValidationNoEcho(() =>
+        store.addNode(graph.id, {
+          kind: "fact",
+          onConflict: SECRET_TOKEN as unknown as "reject",
+          content: "Body",
+        }),
+      );
+      assertValidationNoEcho(() =>
+        store.updateNode(graph.id, nodeA.id, {
+          tier: SECRET_TOKEN as unknown as ContextTier,
+        }),
+      );
+      assertValidationNoEcho(() =>
+        store.updateNode(graph.id, nodeA.id, {
+          status: SECRET_TOKEN as unknown as NodeStatus,
+        }),
+      );
+      assertValidationNoEcho(() =>
+        store.addEdge(graph.id, {
+          sourceId: nodeA.id,
+          targetId: nodeB.id,
+          kind: SECRET_TOKEN as unknown as EdgeKind,
+        }),
+      );
+
+      assert.deepEqual(store.getRawGraphSnapshot(graph.id), before);
     } finally {
       store.close();
     }

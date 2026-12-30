@@ -209,17 +209,41 @@ interface TestHarness {
   baseUrl: string;
 }
 
+type HarnessOptions = Parameters<typeof createContextGraphServer>[0] & {
+  seed?: (store: GraphStore) => void;
+};
+
 async function withHarness<T>(
-  serverOptions: Parameters<typeof createContextGraphServer>[0],
+  options: HarnessOptions,
   fn: (h: TestHarness) => Promise<T>,
 ): Promise<T> {
-  const app = createContextGraphServer({
-    dataPath: ":memory:",
-    port: 0,
-    authToken: "",
-    ...serverOptions,
-  });
-  const bound = await app.start(0, "127.0.0.1");
+  const { seed, ...serverOptions } = options ?? {};
+  let ownedSeedStore: GraphStore | undefined;
+  if (seed) {
+    assert.equal(serverOptions.store, undefined, "withHarness cannot combine seed with an explicit store");
+    ownedSeedStore = new GraphStore(serverOptions.dataPath ?? ":memory:");
+    try {
+      seed(ownedSeedStore);
+    } catch (err) {
+      ownedSeedStore.close();
+      throw err;
+    }
+  }
+  let app: ContextGraphServerInstance;
+  let bound: { host: string; port: number; url: string };
+  try {
+    app = createContextGraphServer({
+      dataPath: ":memory:",
+      port: 0,
+      authToken: "",
+      ...serverOptions,
+      ...(ownedSeedStore ? { store: ownedSeedStore } : {}),
+    });
+    bound = await app.start(0, "127.0.0.1");
+  } catch (err) {
+    ownedSeedStore?.close();
+    throw err;
+  }
   const session = new ContextGraphMcpSession(app.store);
   try {
     return await fn({
@@ -230,6 +254,7 @@ async function withHarness<T>(
     });
   } finally {
     await app.close();
+    ownedSeedStore?.close();
   }
 }
 
@@ -430,6 +455,36 @@ class StdioJsonRpcClient {
   }
 }
 
+async function stdioMcpCallRaw(
+  client: StdioJsonRpcClient,
+  name: string,
+  args: Record<string, unknown>,
+  id: number | string = 1,
+): Promise<McpCallEnvelope> {
+  const rpc = await client.sendNdjson({
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: { name, arguments: args },
+  });
+  assert.equal(rpc.jsonrpc, "2.0");
+  assert.equal(rpc.id, id);
+  assert.equal(rpc.error, undefined, `stdio MCP ${name} rpc error=${JSON.stringify(rpc.error)}`);
+  const result = rpc.result as {
+    isError?: boolean;
+    content: Array<{ type: string; text: string }>;
+  };
+  const text = result.content[0]?.text ?? "";
+  const parsed = JSON.parse(text) as Json;
+  return {
+    isError: result.isError === true,
+    text,
+    raw: JSON.stringify(rpc),
+    parsed,
+    rpc,
+  };
+}
+
 async function httpJson(
   url: string,
   init?: RequestInit,
@@ -573,42 +628,66 @@ function seedAclGraph(store: GraphStore, graphId: string): void {
 
   // Incident edges in every direction: private->public, coding->private (depends_on),
   // private->private, and public->private conflicts_with.
-  store.addEdge(graphId, {
-    id: "edge_priv_to_pub",
-    sourceId: PRIVATE_NODE_ID,
-    targetId: "pub_pin",
-    kind: "depends_on",
-  });
-  store.addEdge(graphId, {
-    id: "edge_code_to_priv",
-    sourceId: "code_fact",
-    targetId: PRIVATE_NODE_ID,
-    kind: "depends_on",
-  });
-  store.addEdge(graphId, {
-    id: "edge_priv_to_priv",
-    sourceId: PRIVATE_NODE_ID,
-    targetId: PRIVATE_AUX_NODE_ID,
-    kind: "depends_on",
-  });
-  store.addEdge(graphId, {
-    id: "edge_code_to_pub",
-    sourceId: "code_fact",
-    targetId: "pub_pin",
-    kind: "depends_on",
-  });
-  store.addEdge(graphId, {
-    id: "edge_pub_conflict_priv",
-    sourceId: "pub_conflict",
-    targetId: PRIVATE_NODE_ID,
-    kind: "conflicts_with",
-  });
+  store.addEdge(
+    graphId,
+    {
+      id: "edge_priv_to_pub",
+      sourceId: PRIVATE_NODE_ID,
+      targetId: "pub_pin",
+      kind: "depends_on",
+    },
+    { viewerScopes: ["*"] },
+  );
+  store.addEdge(
+    graphId,
+    {
+      id: "edge_code_to_priv",
+      sourceId: "code_fact",
+      targetId: PRIVATE_NODE_ID,
+      kind: "depends_on",
+    },
+    { viewerScopes: ["*"] },
+  );
+  store.addEdge(
+    graphId,
+    {
+      id: "edge_priv_to_priv",
+      sourceId: PRIVATE_NODE_ID,
+      targetId: PRIVATE_AUX_NODE_ID,
+      kind: "depends_on",
+    },
+    { viewerScopes: ["*"] },
+  );
+  store.addEdge(
+    graphId,
+    {
+      id: "edge_code_to_pub",
+      sourceId: "code_fact",
+      targetId: "pub_pin",
+      kind: "depends_on",
+    },
+    { viewerScopes: ["*"] },
+  );
+  store.addEdge(
+    graphId,
+    {
+      id: "edge_pub_conflict_priv",
+      sourceId: "pub_conflict",
+      targetId: PRIVATE_NODE_ID,
+      kind: "conflicts_with",
+    },
+    { viewerScopes: ["*"] },
+  );
 
   // Public node superseded by private node to verify supersededBy redaction.
-  store.resolveConflict(graphId, {
-    winnerNodeId: PRIVATE_NODE_ID,
-    loserNodeId: "pub_superseded",
-  });
+  store.resolveConflict(
+    graphId,
+    {
+      winnerNodeId: PRIVATE_NODE_ID,
+      loserNodeId: "pub_superseded",
+    },
+    { viewerScopes: ["*"] },
+  );
 }
 
 function seedMergeSourceGraph(store: GraphStore, sourceId: string): void {
@@ -661,18 +740,26 @@ function seedMergeSourceGraph(store: GraphStore, sourceId: string): void {
       originContent: "TARGET_EXISTING_PRIV_CONTENT",
     },
   });
-  store.addEdge(sourceId, {
-    id: "src_edge_priv_pub",
-    sourceId: PRIVATE_NODE_ID,
-    targetId: "src_pub",
-    kind: "depends_on",
-  });
-  store.addEdge(sourceId, {
-    id: "src_edge_priv_priv",
-    sourceId: PRIVATE_NODE_ID,
-    targetId: PRIVATE_AUX_NODE_ID,
-    kind: "depends_on",
-  });
+  store.addEdge(
+    sourceId,
+    {
+      id: "src_edge_priv_pub",
+      sourceId: PRIVATE_NODE_ID,
+      targetId: "src_pub",
+      kind: "depends_on",
+    },
+    { viewerScopes: ["*"] },
+  );
+  store.addEdge(
+    sourceId,
+    {
+      id: "src_edge_priv_priv",
+      sourceId: PRIVATE_NODE_ID,
+      targetId: PRIVATE_AUX_NODE_ID,
+      kind: "depends_on",
+    },
+    { viewerScopes: ["*"] },
+  );
 }
 
 function seedHiddenTargetNode(store: GraphStore, targetId: string): void {
@@ -1268,11 +1355,15 @@ async function assertFullAclAudit(
         content: PRIVATE_CONTENT,
         aclScopes: ["personal:private"],
       });
-      h.store.addEdge(resolveGraphId, {
-        sourceId: "pub_c",
-        targetId: PRIVATE_NODE_ID,
-        kind: "conflicts_with",
-      });
+      h.store.addEdge(
+        resolveGraphId,
+        {
+          sourceId: "pub_c",
+          targetId: PRIVATE_NODE_ID,
+          kind: "conflicts_with",
+        },
+        { viewerScopes: ["*"] },
+      );
       const res = viaHttp
         ? await httpMcpCallRaw(h.baseUrl, "cg_resolve_conflict", {
             graphId: resolveGraphId,
@@ -1449,24 +1540,31 @@ describe("cg-hardening-e2e: 2. personal:private zero-leak audit", () => {
 
   it("hard-blocks personal:private under strictCodingAgentMode: true even with ['*'] and ['personal:private']", async () => {
     await withSavedAclEnv(async () => {
-      await withHarness({ strictCodingAgentMode: true }, async (h) => {
-        const graphId = "acl_strict_opt";
-        const mergeSourceId = "acl_merge_src_strict_opt";
-        seedAclGraph(h.store, graphId);
-        seedMergeSourceGraph(h.store, mergeSourceId);
-        h.store.saveCompiledTokens(graphId, [1, 2, 3]);
-
-        for (const viewerScopes of [
-          undefined,
-          ["coding:*"],
-          ["ops:fleet"],
-          ["personal:*"],
-          ["personal:private"],
-          ["*"],
-        ] as Array<string[] | undefined>) {
-          await assertFullAclAudit(h, graphId, mergeSourceId, viewerScopes, false, "strict_opt");
-        }
-      });
+      const graphId = "acl_strict_opt";
+      const mergeSourceId = "acl_merge_src_strict_opt";
+      await withHarness(
+        {
+          strictCodingAgentMode: true,
+          seed: (store) => {
+            seedAclGraph(store, graphId);
+            seedMergeSourceGraph(store, mergeSourceId);
+            store.saveCompiledTokens(graphId, [1, 2, 3]);
+          },
+        },
+        async (h) => {
+          assert.equal(h.store.getAclPolicy().strictCodingAgentMode, true);
+          for (const viewerScopes of [
+            undefined,
+            ["coding:*"],
+            ["ops:fleet"],
+            ["personal:*"],
+            ["personal:private"],
+            ["*"],
+          ] as Array<string[] | undefined>) {
+            await assertFullAclAudit(h, graphId, mergeSourceId, viewerScopes, false, "strict_opt");
+          }
+        },
+      );
     });
   });
 
@@ -1495,6 +1593,479 @@ describe("cg-hardening-e2e: 2. personal:private zero-leak audit", () => {
           await assertFullAclAudit(h, graphId, mergeSourceId, viewerScopes, false, "strict_env");
         }
       });
+    });
+  });
+
+  it("enforces fail-closed direct Store APIs (getNode, updateNode, deleteNode, addEdge, ingestTurn, resolveConflict, deleteGraph) in default and strict mode", async () => {
+    await withSavedAclEnv(async () => {
+      const seedDirectStoreGraph = (store: GraphStore, graphId: string) => {
+        store.createGraph({ id: graphId, name: `Direct Store ACL ${graphId}` });
+        store.addNode(graphId, {
+          id: "pub_a",
+          kind: "fact",
+          scope: "shared-work",
+          content: "PUBLIC_DIRECT_FACT",
+          aclScopes: [],
+        });
+        store.addNode(graphId, {
+          id: "pub_retract_scope",
+          kind: "fact",
+          scope: "retract-scope",
+          content: "PUBLIC_RETRACTABLE",
+          aclScopes: [],
+        });
+        store.addNode(graphId, {
+          id: "code_a",
+          kind: "fact",
+          scope: "shared-work",
+          content: "CODING_DIRECT_FACT",
+          aclScopes: ["coding:context-graph"],
+        });
+        store.addNode(graphId, {
+          id: PRIVATE_NODE_ID,
+          kind: "decision",
+          scope: "retract-scope",
+          content: PRIVATE_CONTENT,
+          summary: PRIVATE_LABEL,
+          aclScopes: ["personal:private"],
+        });
+        store.addNode(graphId, {
+          id: "priv_conflict",
+          kind: "fact",
+          scope: "shared-work",
+          content: PRIVATE_AUX_CONTENT,
+          summary: PRIVATE_AUX_LABEL,
+          aclScopes: ["personal:private"],
+        });
+        store.addNode(graphId, {
+          id: "priv_del",
+          kind: "fact",
+          scope: "shared-work",
+          content: "PRIV_DELETABLE_FACT",
+          aclScopes: ["personal:private"],
+        });
+        store.addEdge(
+          graphId,
+          {
+            id: "direct_conflict_edge",
+            sourceId: "pub_a",
+            targetId: "priv_conflict",
+            kind: "conflicts_with",
+          },
+          { viewerScopes: ["*"] },
+        );
+      };
+
+      const assertNotFoundHidden = (fn: () => unknown, label: string) => {
+        let caught: unknown;
+        try {
+          fn();
+        } catch (err) {
+          caught = err;
+        }
+        assert.ok(caught instanceof NotFoundError, `${label}: expected NotFoundError`);
+        assert.equal(caught.code, "NOT_FOUND", `${label}: code`);
+        assert.equal(caught.statusCode, 404, `${label}: statusCode`);
+        assertNonePresent(caught.message, PRIVATE_CONTENT_MARKERS, label);
+      };
+
+      const assertAclForbidden = (fn: () => unknown, label: string) => {
+        let caught: unknown;
+        try {
+          fn();
+        } catch (err) {
+          caught = err;
+        }
+        assert.ok(caught instanceof ContextGraphError, `${label}: expected ContextGraphError`);
+        assert.equal(caught.code, "ACL_FORBIDDEN", `${label}: code`);
+        assert.equal(caught.statusCode, 403, `${label}: statusCode`);
+        assertZeroPrivateLeak(caught.message, label);
+      };
+
+      // Part 1: Default mode fails closed when opts are omitted or unauthorized, and succeeds when authorized.
+      const defaultStore = new GraphStore(":memory:");
+      try {
+        const g = "direct_default";
+        seedDirectStoreGraph(defaultStore, g);
+
+        // Public node remains accessible with omitted opts.
+        assert.equal(defaultStore.getNode(g, "pub_a").id, "pub_a");
+
+        for (const [tag, opts] of [
+          ["omitted", undefined],
+          ["coding:*", { viewerScopes: ["coding:*"] }],
+          ["personal:*", { viewerScopes: ["personal:*"] }],
+        ] as Array<[string, { viewerScopes?: string[] } | undefined]>) {
+          assertNotFoundHidden(() => defaultStore.getNode(g, PRIVATE_NODE_ID, opts), `default getNode [${tag}]`);
+          assertNotFoundHidden(
+            () => defaultStore.updateNode(g, PRIVATE_NODE_ID, { summary: "FORBIDDEN_EDIT" }, opts),
+            `default updateNode [${tag}]`,
+          );
+          assertNotFoundHidden(() => defaultStore.deleteNode(g, "priv_del", opts), `default deleteNode [${tag}]`);
+          assertNotFoundHidden(
+            () =>
+              defaultStore.addEdge(
+                g,
+                { sourceId: PRIVATE_NODE_ID, targetId: "pub_a", kind: "depends_on" },
+                opts,
+              ),
+            `default addEdge priv->pub [${tag}]`,
+          );
+          assertNotFoundHidden(
+            () =>
+              defaultStore.addEdge(
+                g,
+                { sourceId: "pub_a", targetId: PRIVATE_NODE_ID, kind: "depends_on" },
+                opts,
+              ),
+            `default addEdge pub->priv [${tag}]`,
+          );
+          assertNotFoundHidden(
+            () => defaultStore.ingestTurn(g, { turn: 2, retractNodeIds: [PRIVATE_NODE_ID] }, opts),
+            `default ingestTurn retractNodeIds [${tag}]`,
+          );
+          assertNotFoundHidden(
+            () =>
+              defaultStore.ingestTurn(
+                g,
+                { turn: 2, summaries: [{ content: "Forbidden summary", targetNodeIds: [PRIVATE_NODE_ID] }] },
+                opts,
+              ),
+            `default ingestTurn summaries [${tag}]`,
+          );
+          assertNotFoundHidden(
+            () =>
+              defaultStore.resolveConflict(g, { winnerNodeId: "pub_a", loserNodeId: "priv_conflict" }, opts),
+            `default resolveConflict pub/priv [${tag}]`,
+          );
+          assertNotFoundHidden(
+            () =>
+              defaultStore.resolveConflict(g, { winnerNodeId: "priv_conflict", loserNodeId: "pub_a" }, opts),
+            `default resolveConflict priv/pub [${tag}]`,
+          );
+          assertAclForbidden(() => defaultStore.deleteGraph(g, opts), `default deleteGraph [${tag}]`);
+        }
+
+        // Scoped non-private nodes (coding:context-graph) also fail closed when caller scopes do not match.
+        assertNotFoundHidden(
+          () => defaultStore.getNode(g, "code_a", { viewerScopes: ["ops:fleet"] }),
+          "default getNode mismatched scope coding",
+        );
+        assertNotFoundHidden(
+          () => defaultStore.updateNode(g, "code_a", { summary: "FORBIDDEN_CODE_EDIT" }, { viewerScopes: ["ops:fleet"] }),
+          "default updateNode mismatched scope coding",
+        );
+        assertNotFoundHidden(
+          () => defaultStore.deleteNode(g, "code_a", { viewerScopes: ["ops:fleet"] }),
+          "default deleteNode mismatched scope coding",
+        );
+
+        // retractScopes with omitted opts retracts only visible public nodes and leaves private nodes active.
+        const scopeRetract = defaultStore.ingestTurn(g, { turn: 2, retractScopes: ["retract-scope"] });
+        assert.deepEqual(scopeRetract.retractedNodeIds, ["pub_retract_scope"]);
+        assert.equal(defaultStore.getNodeRaw(g, "pub_retract_scope").status, "retracted");
+        assert.equal(defaultStore.getNodeRaw(g, PRIVATE_NODE_ID).status, "active");
+        assert.equal(defaultStore.getNodeRaw(g, PRIVATE_NODE_ID).summary, PRIVATE_LABEL);
+        assert.equal(defaultStore.getNodeRaw(g, "priv_conflict").status, "active");
+        assert.equal(defaultStore.getNodeRaw(g, "priv_del").status, "active");
+        assert.equal(defaultStore.listAllEdgesRaw(g).length, 1);
+
+        // Authorized calls in default mode succeed.
+        const privOpts = { viewerScopes: ["personal:private"] };
+        const starOpts = { viewerScopes: ["*"] };
+        assert.equal(defaultStore.getNode(g, PRIVATE_NODE_ID, privOpts).content, PRIVATE_CONTENT);
+        assert.equal(defaultStore.getNode(g, "code_a", { viewerScopes: ["coding:*"] }).id, "code_a");
+        const updatedPriv = defaultStore.updateNode(g, PRIVATE_NODE_ID, { summary: "UPDATED_PRIV_SUMMARY" }, privOpts);
+        assert.equal(updatedPriv.summary, "UPDATED_PRIV_SUMMARY");
+        const addedEdge = defaultStore.addEdge(
+          g,
+          { id: "auth_edge_priv_pub", sourceId: PRIVATE_NODE_ID, targetId: "pub_a", kind: "depends_on" },
+          privOpts,
+        );
+        assert.equal(addedEdge.id, "auth_edge_priv_pub");
+        const authTurn = defaultStore.ingestTurn(
+          g,
+          {
+            turn: 3,
+            summaries: [{ id: "auth_sum", content: "Authorized summary", targetNodeIds: [PRIVATE_NODE_ID] }],
+            retractNodeIds: [PRIVATE_NODE_ID],
+          },
+          privOpts,
+        );
+        assert.deepEqual(authTurn.retractedNodeIds, [PRIVATE_NODE_ID]);
+        assert.equal(defaultStore.getNodeRaw(g, PRIVATE_NODE_ID).status, "retracted");
+        const resolved = defaultStore.resolveConflict(
+          g,
+          { winnerNodeId: "pub_a", loserNodeId: "priv_conflict" },
+          privOpts,
+        );
+        assert.equal(resolved.loser.status, "superseded");
+        assert.equal(resolved.loser.supersededBy, "pub_a");
+        assert.equal(defaultStore.deleteNode(g, "priv_del", privOpts), true);
+        assert.equal(defaultStore.listAllNodesRaw(g).some((n) => n.id === "priv_del"), false);
+
+        // deleteGraph still rejects personal:private because code_a is outside caller's scopes; '*' succeeds.
+        assertAclForbidden(() => defaultStore.deleteGraph(g, privOpts), "default deleteGraph missing coding scope");
+        assert.equal(defaultStore.hasGraph(g), true);
+        assert.equal(defaultStore.deleteGraph(g, starOpts), true);
+        assert.equal(defaultStore.hasGraph(g), false);
+
+        // Public-only graph deletes cleanly with omitted opts.
+        defaultStore.createGraph({ id: "direct_pub_only", name: "Public Only" });
+        defaultStore.addNode("direct_pub_only", { id: "p1", kind: "fact", content: "PUB_ONLY", aclScopes: [] });
+        assert.equal(defaultStore.deleteGraph("direct_pub_only"), true);
+        assert.equal(defaultStore.hasGraph("direct_pub_only"), false);
+      } finally {
+        defaultStore.close();
+      }
+
+      // Part 2: Strict mode hard-blocks all 7 direct Store APIs on personal:private EVEN with ['*'] and ['personal:private'].
+      const assertStrictBlocked = (store: GraphStore, g: string, modeTag: string) => {
+        for (const [tag, opts] of [
+          ["omitted", undefined],
+          ["personal:private", { viewerScopes: ["personal:private"] }],
+          ["*", { viewerScopes: ["*"] }],
+        ] as Array<[string, { viewerScopes?: string[] } | undefined]>) {
+          assertNotFoundHidden(() => store.getNode(g, PRIVATE_NODE_ID, opts), `${modeTag} getNode [${tag}]`);
+          assertNotFoundHidden(
+            () => store.updateNode(g, PRIVATE_NODE_ID, { summary: "STRICT_EDIT" }, opts),
+            `${modeTag} updateNode [${tag}]`,
+          );
+          assertNotFoundHidden(() => store.deleteNode(g, "priv_del", opts), `${modeTag} deleteNode [${tag}]`);
+          assertNotFoundHidden(
+            () =>
+              store.addEdge(g, { sourceId: PRIVATE_NODE_ID, targetId: "pub_a", kind: "depends_on" }, opts),
+            `${modeTag} addEdge priv->pub [${tag}]`,
+          );
+          assertNotFoundHidden(
+            () =>
+              store.addEdge(g, { sourceId: "pub_a", targetId: PRIVATE_NODE_ID, kind: "depends_on" }, opts),
+            `${modeTag} addEdge pub->priv [${tag}]`,
+          );
+          assertNotFoundHidden(
+            () => store.ingestTurn(g, { turn: 2, retractNodeIds: [PRIVATE_NODE_ID] }, opts),
+            `${modeTag} ingestTurn retractNodeIds [${tag}]`,
+          );
+          assertNotFoundHidden(
+            () =>
+              store.ingestTurn(
+                g,
+                { turn: 2, summaries: [{ content: "Strict summary", targetNodeIds: [PRIVATE_NODE_ID] }] },
+                opts,
+              ),
+            `${modeTag} ingestTurn summaries [${tag}]`,
+          );
+          assertNotFoundHidden(
+            () => store.resolveConflict(g, { winnerNodeId: "pub_a", loserNodeId: "priv_conflict" }, opts),
+            `${modeTag} resolveConflict [${tag}]`,
+          );
+          assertAclForbidden(() => store.deleteGraph(g, opts), `${modeTag} deleteGraph [${tag}]`);
+        }
+
+        // Even with viewerScopes: ['*'], retractScopes leaves personal:private active in strict mode.
+        const strictRetract = store.ingestTurn(
+          g,
+          { turn: 3, retractScopes: ["retract-scope"] },
+          { viewerScopes: ["*"] },
+        );
+        assert.equal(strictRetract.retractedNodeIds.includes(PRIVATE_NODE_ID), false);
+        assert.equal(store.getNodeRaw(g, PRIVATE_NODE_ID).status, "active");
+        assert.equal(store.getNodeRaw(g, PRIVATE_NODE_ID).summary, PRIVATE_LABEL);
+        assert.equal(store.getNodeRaw(g, "priv_conflict").status, "active");
+        assert.equal(store.getNodeRaw(g, "priv_del").status, "active");
+        assert.equal(store.listAllEdgesRaw(g).length, 1);
+        assert.equal(store.hasGraph(g), true);
+
+        // Non-private scoped nodes remain hidden to mismatched scopes in strict mode and succeed when authorized.
+        assertNotFoundHidden(
+          () => store.getNode(g, "code_a", { viewerScopes: ["ops:fleet"] }),
+          `${modeTag} coding mismatched scope fails closed`,
+        );
+        assert.equal(store.getNode(g, "code_a", { viewerScopes: ["coding:*"] }).id, "code_a");
+        store.createGraph({ id: `${g}_coding_only`, name: "Coding Only" });
+        store.addNode(`${g}_coding_only`, {
+          id: "co1",
+          kind: "fact",
+          content: "CODING_ONLY",
+          aclScopes: ["coding:context-graph"],
+        });
+        assertAclForbidden(
+          () => store.deleteGraph(`${g}_coding_only`, { viewerScopes: ["ops:fleet"] }),
+          `${modeTag} coding-only deleteGraph mismatched scope`,
+        );
+        assert.equal(store.deleteGraph(`${g}_coding_only`, { viewerScopes: ["coding:*"] }), true);
+      };
+
+      // Strict mode via explicit server/store option.
+      await withHarness(
+        {
+          strictCodingAgentMode: true,
+          seed: (store) => seedDirectStoreGraph(store, "direct_strict_opt"),
+        },
+        async ({ store }) => {
+          assert.equal(store.getAclPolicy().strictCodingAgentMode, true);
+          assertStrictBlocked(store, "direct_strict_opt", "strict_opt");
+        },
+      );
+
+      // Strict mode dynamically via CG_STRICT_CODING_AGENT_MODE=1.
+      const envStore = new GraphStore(":memory:");
+      try {
+        seedDirectStoreGraph(envStore, "direct_strict_env");
+        process.env.CG_STRICT_CODING_AGENT_MODE = "1";
+        assertStrictBlocked(envStore, "direct_strict_env", "strict_env");
+      } finally {
+        envStore.close();
+      }
+    });
+  });
+
+  it("enforces ACL protection on DELETE /v1/graphs/:id in normal and strict modes", async () => {
+    await withSavedAclEnv(async () => {
+      const seedDeleteGraphs = (store: GraphStore, prefix: string) => {
+        // Mixed graph: public + coding + personal:private
+        store.createGraph({ id: `${prefix}_mixed`, name: "Mixed" });
+        store.addNode(`${prefix}_mixed`, { id: "p1", kind: "fact", content: "PUB", aclScopes: [] });
+        store.addNode(`${prefix}_mixed`, {
+          id: "c1",
+          kind: "fact",
+          content: "CODE",
+          aclScopes: ["coding:context-graph"],
+        });
+        store.addNode(`${prefix}_mixed`, {
+          id: PRIVATE_NODE_ID,
+          kind: "decision",
+          content: PRIVATE_CONTENT,
+          summary: PRIVATE_LABEL,
+          aclScopes: ["personal:private"],
+        });
+
+        // Private + public graph
+        store.createGraph({ id: `${prefix}_priv`, name: "Private Only" });
+        store.addNode(`${prefix}_priv`, { id: "p1", kind: "fact", content: "PUB", aclScopes: [] });
+        store.addNode(`${prefix}_priv`, {
+          id: PRIVATE_NODE_ID,
+          kind: "decision",
+          content: PRIVATE_CONTENT,
+          aclScopes: ["personal:private"],
+        });
+
+        // Coding + public graph
+        store.createGraph({ id: `${prefix}_code`, name: "Coding Only" });
+        store.addNode(`${prefix}_code`, { id: "p1", kind: "fact", content: "PUB", aclScopes: [] });
+        store.addNode(`${prefix}_code`, {
+          id: "c1",
+          kind: "fact",
+          content: "CODE",
+          aclScopes: ["coding:context-graph"],
+        });
+
+        // Public-only graph
+        store.createGraph({ id: `${prefix}_pub`, name: "Public Only" });
+        store.addNode(`${prefix}_pub`, { id: "p1", kind: "fact", content: "PUB", aclScopes: [] });
+      };
+
+      // Normal mode
+      await withHarness(
+        { seed: (store) => seedDeleteGraphs(store, "del_norm") },
+        async ({ store, baseUrl }) => {
+          for (const scopes of [undefined, ["coding:*"], ["personal:*"], ["personal:private"]] as Array<
+            string[] | undefined
+          >) {
+            const res = await httpJson(
+              `${baseUrl}/v1/graphs/del_norm_mixed${scopesQuery(scopes)}`,
+              { method: "DELETE" },
+            );
+            assert.equal(res.status, 403, `normal DELETE mixed [${JSON.stringify(scopes)}] status`);
+            assert.equal(res.body.ok, false);
+            assert.equal((res.body.error as Json).code, "ACL_FORBIDDEN");
+            assertZeroPrivateLeak(res.raw, `normal DELETE mixed [${JSON.stringify(scopes)}]`);
+            assert.equal(store.hasGraph("del_norm_mixed"), true);
+          }
+
+          const okMixed = await httpJson(`${baseUrl}/v1/graphs/del_norm_mixed?viewerScopes=*`, {
+            method: "DELETE",
+          });
+          assert.equal(okMixed.status, 200);
+          assert.equal(okMixed.body.ok, true);
+          assert.equal(okMixed.body.deleted, true);
+          assert.equal(store.hasGraph("del_norm_mixed"), false);
+
+          const denyPriv = await httpJson(`${baseUrl}/v1/graphs/del_norm_priv`, { method: "DELETE" });
+          assert.equal(denyPriv.status, 403);
+          assert.equal((denyPriv.body.error as Json).code, "ACL_FORBIDDEN");
+          assert.equal(store.hasGraph("del_norm_priv"), true);
+
+          const okPriv = await httpJson(
+            `${baseUrl}/v1/graphs/del_norm_priv?viewerScopes=personal:private`,
+            { method: "DELETE" },
+          );
+          assert.equal(okPriv.status, 200);
+          assert.equal(okPriv.body.ok, true);
+          assert.equal(okPriv.body.deleted, true);
+          assert.equal(store.hasGraph("del_norm_priv"), false);
+
+          const okPub = await httpJson(`${baseUrl}/v1/graphs/del_norm_pub`, { method: "DELETE" });
+          assert.equal(okPub.status, 200);
+          assert.equal(okPub.body.ok, true);
+          assert.equal(okPub.body.deleted, true);
+          assert.equal(store.hasGraph("del_norm_pub"), false);
+        },
+      );
+
+      // Strict mode via strictCodingAgentMode: true (403 even with '*')
+      await withHarness(
+        {
+          strictCodingAgentMode: true,
+          seed: (store) => seedDeleteGraphs(store, "del_strict"),
+        },
+        async ({ store, baseUrl }) => {
+          for (const scopes of [undefined, ["coding:*"], ["personal:*"], ["personal:private"], ["*"]] as Array<
+            string[] | undefined
+          >) {
+            const res = await httpJson(
+              `${baseUrl}/v1/graphs/del_strict_priv${scopesQuery(scopes)}`,
+              { method: "DELETE" },
+            );
+            assert.equal(res.status, 403, `strict DELETE priv [${JSON.stringify(scopes)}] status`);
+            assert.equal(res.body.ok, false);
+            assert.equal((res.body.error as Json).code, "ACL_FORBIDDEN");
+            assertZeroPrivateLeak(res.raw, `strict DELETE priv [${JSON.stringify(scopes)}]`);
+            assert.equal(store.hasGraph("del_strict_priv"), true);
+            assert.equal(store.getNodeRaw("del_strict_priv", PRIVATE_NODE_ID).content, PRIVATE_CONTENT);
+          }
+
+          // Non-private coding-only graph in strict mode rejects mismatched scopes and succeeds when authorized.
+          const denyCode = await httpJson(`${baseUrl}/v1/graphs/del_strict_code?viewerScopes=ops:fleet`, {
+            method: "DELETE",
+          });
+          assert.equal(denyCode.status, 403);
+          assert.equal((denyCode.body.error as Json).code, "ACL_FORBIDDEN");
+          const okCode = await httpJson(`${baseUrl}/v1/graphs/del_strict_code?viewerScopes=coding:*`, {
+            method: "DELETE",
+          });
+          assert.equal(okCode.status, 200);
+          assert.equal(okCode.body.ok, true);
+          assert.equal(okCode.body.deleted, true);
+          assert.equal(store.hasGraph("del_strict_code"), false);
+        },
+      );
+
+      // Strict mode dynamically via CG_STRICT_CODING_AGENT_MODE=1
+      await withHarness(
+        { seed: (store) => seedDeleteGraphs(store, "del_env") },
+        async ({ store, baseUrl }) => {
+          process.env.CG_STRICT_CODING_AGENT_MODE = "1";
+          const res = await httpJson(`${baseUrl}/v1/graphs/del_env_priv?viewerScopes=*`, {
+            method: "DELETE",
+          });
+          assert.equal(res.status, 403);
+          assert.equal(res.body.ok, false);
+          assert.equal((res.body.error as Json).code, "ACL_FORBIDDEN");
+          assertZeroPrivateLeak(res.raw, "strict-env DELETE priv [*]");
+          assert.equal(store.hasGraph("del_env_priv"), true);
+        },
+      );
     });
   });
 });
@@ -2104,6 +2675,368 @@ describe("cg-hardening-e2e: 3. Write security guard across Store, HTTP, and MCP"
       );
 
       assertNoSecretLeak(store.listAllNodesRaw("guard_mcp"), "guard_mcp raw db");
+    });
+  });
+
+  it("emits zero-echo VALIDATION_ERROR without leaking secret values across Store, REST, stdio MCP, and Streamable HTTP /mcp", async () => {
+    await withHarness({}, async ({ store, baseUrl }) => {
+      const graphId = "val_zero_echo";
+      store.createGraph({ id: graphId, name: "Validation Zero Echo" });
+      store.addNode(graphId, { id: "n1", kind: "fact", content: "Baseline node 1" });
+      store.addNode(graphId, { id: "n2", kind: "fact", content: "Baseline node 2" });
+      const baselineCount = store.listAllNodesRaw(graphId).length;
+
+      const assertStoreValErr = (fn: () => unknown, label: string) => {
+        let caught: unknown;
+        try {
+          fn();
+        } catch (err) {
+          caught = err;
+        }
+        assert.ok(caught instanceof ContextGraphError, `${label}: expected ContextGraphError`);
+        assert.equal(caught.code, "VALIDATION_ERROR", `${label}: code`);
+        assert.equal(caught.statusCode, 400, `${label}: statusCode`);
+        assertNoSecretLeak(`${caught.message} ${caught.stack ?? ""} ${JSON.stringify(caught)}`, label);
+      };
+
+      const assertHttpValErr = (
+        res: { status: number; raw: string; body: Json },
+        label: string,
+      ) => {
+        assert.equal(res.status, 400, `${label}: status`);
+        assert.equal(res.body.ok, false, `${label}: ok`);
+        assert.equal((res.body.error as Json).code, "VALIDATION_ERROR", `${label}: code`);
+        assertNoSecretLeak(res.raw, label);
+      };
+
+      const assertMcpValErr = (res: McpCallEnvelope, label: string) => {
+        assert.equal(res.isError, true, `${label}: isError`);
+        assert.equal(res.parsed.ok, false, `${label}: ok`);
+        assert.equal(res.parsed.code, "VALIDATION_ERROR", `${label}: code`);
+        assertNoSecretLeak(res.raw, label);
+      };
+
+      // Direct Store
+      const invalidNodePayloads: Array<[string, Record<string, unknown>]> = [
+        ["kind", { kind: FAKE_OPENAI_SECRET, content: "ok" }],
+        ["role", { kind: "fact", role: FAKE_GITHUB_SECRET, content: "ok" }],
+        ["tier", { kind: "fact", tier: FAKE_OPENAI_SECRET, content: "ok" }],
+        ["status", { kind: "fact", status: FAKE_GITHUB_SECRET, content: "ok" }],
+        ["authority", { kind: "fact", authority: FAKE_OPENAI_SECRET, content: "ok" }],
+        ["onConflict", { kind: "fact", onConflict: FAKE_GITHUB_SECRET, content: "ok" }],
+      ];
+      for (const [field, payload] of invalidNodePayloads) {
+        assertStoreValErr(
+          () => store.addNode(graphId, payload as unknown as Parameters<GraphStore["addNode"]>[1]),
+          `store.addNode invalid ${field}`,
+        );
+      }
+      assertStoreValErr(
+        () => store.updateNode(graphId, "n1", { tier: FAKE_OPENAI_SECRET as unknown as "working_subgraph" }),
+        "store.updateNode invalid tier",
+      );
+      assertStoreValErr(
+        () => store.updateNode(graphId, "n1", { status: FAKE_GITHUB_SECRET as unknown as "active" }),
+        "store.updateNode invalid status",
+      );
+      assertStoreValErr(
+        () =>
+          store.addEdge(graphId, {
+            sourceId: "n1",
+            targetId: "n2",
+            kind: FAKE_OPENAI_SECRET as unknown as "depends_on",
+          }),
+        "store.addEdge invalid kind",
+      );
+
+      // REST
+      const httpNodePayloads: Array<[string, Record<string, unknown>]> = [
+        ...invalidNodePayloads,
+        ["evidenceRefs.kind", { kind: "fact", content: "ok", evidenceRefs: [{ kind: FAKE_OPENAI_SECRET, ref: "doc.md" }] }],
+      ];
+      for (const [field, payload] of httpNodePayloads) {
+        assertHttpValErr(
+          await httpJson(`${baseUrl}/v1/graphs/${graphId}/nodes`, {
+            method: "POST",
+            headers: JSON_HEADERS,
+            body: JSON.stringify(payload),
+          }),
+          `REST POST /nodes invalid ${field}`,
+        );
+      }
+      assertHttpValErr(
+        await httpJson(`${baseUrl}/v1/graphs/${graphId}/nodes/n1`, {
+          method: "PATCH",
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ tier: FAKE_OPENAI_SECRET }),
+        }),
+        "REST PATCH /nodes invalid tier",
+      );
+      assertHttpValErr(
+        await httpJson(`${baseUrl}/v1/graphs/${graphId}/nodes/n1`, {
+          method: "PATCH",
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ status: FAKE_GITHUB_SECRET }),
+        }),
+        "REST PATCH /nodes invalid status",
+      );
+      assertHttpValErr(
+        await httpJson(`${baseUrl}/v1/graphs/${graphId}/edges`, {
+          method: "POST",
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ sourceId: "n1", targetId: "n2", kind: FAKE_GITHUB_SECRET }),
+        }),
+        "REST POST /edges invalid kind",
+      );
+      assertHttpValErr(
+        await httpJson(
+          `${baseUrl}/v1/graphs/${graphId}/knowledge-bundle?kinds=${encodeURIComponent(FAKE_OPENAI_SECRET)}`,
+        ),
+        "REST GET /knowledge-bundle invalid kinds",
+      );
+      assertHttpValErr(
+        await httpJson(
+          `${baseUrl}/v1/graphs/${graphId}/knowledge-bundle?minAuthority=${encodeURIComponent(FAKE_GITHUB_SECRET)}`,
+        ),
+        "REST GET /knowledge-bundle invalid minAuthority",
+      );
+      assertHttpValErr(
+        await httpJson(`${baseUrl}/v1/graphs/${graphId}/knowledge-bundle`, {
+          method: "POST",
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ kinds: [FAKE_OPENAI_SECRET] }),
+        }),
+        "REST POST /knowledge-bundle invalid kinds",
+      );
+      assertHttpValErr(
+        await httpJson(`${baseUrl}/v1/graphs/${graphId}/knowledge-bundle`, {
+          method: "POST",
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ minAuthority: FAKE_GITHUB_SECRET }),
+        }),
+        "REST POST /knowledge-bundle invalid minAuthority",
+      );
+
+      // stdio MCP & Streamable HTTP /mcp
+      const stdio = new StdioJsonRpcClient(store);
+      try {
+        const mcpChecks: Array<[string, string, Record<string, unknown>]> = [
+          ...httpNodePayloads.map(
+            ([field, payload]) =>
+              [`cg_add_node invalid ${field}`, "cg_add_node", { graphId, ...payload }] as [
+                string,
+                string,
+                Record<string, unknown>,
+              ],
+          ),
+          [
+            "cg_link_nodes invalid kind",
+            "cg_link_nodes",
+            { graphId, sourceId: "n1", targetId: "n2", kind: FAKE_GITHUB_SECRET },
+          ],
+          [
+            "cg_export_knowledge_bundle invalid kinds",
+            "cg_export_knowledge_bundle",
+            { graphId, kinds: [FAKE_OPENAI_SECRET] },
+          ],
+          [
+            "cg_export_knowledge_bundle invalid minAuthority",
+            "cg_export_knowledge_bundle",
+            { graphId, minAuthority: FAKE_GITHUB_SECRET },
+          ],
+        ];
+
+        for (const [idx, [label, toolName, args]] of mcpChecks.entries()) {
+          assertMcpValErr(
+            await stdioMcpCallRaw(stdio, toolName, args, `stdio-val-${idx}`),
+            `stdio MCP ${label}`,
+          );
+          assertMcpValErr(
+            await httpMcpCallRaw(baseUrl, toolName, args, `http-val-${idx}`),
+            `Streamable HTTP MCP ${label}`,
+          );
+        }
+      } finally {
+        stdio.stop();
+      }
+
+      assert.equal(store.listAllNodesRaw(graphId).length, baselineCount);
+      assertNoSecretLeak(store.listAllNodesRaw(graphId), "val_zero_echo raw db");
+    });
+  });
+
+  it("blocks secrets in read_file and search args with prune: true across Store, REST, stdio MCP, and Streamable HTTP /mcp", async () => {
+    await withHarness({}, async ({ store, baseUrl }) => {
+      const graphId = "art_args_secret";
+      store.createGraph({ id: graphId, name: "Artifact Args Secret Guard" });
+
+      const cleanReadEvent = {
+        callId: "rf_clean_0",
+        tool: "read_file",
+        ok: true,
+        args: { path: "src/clean.ts" },
+        output: "export const clean = 1;\n",
+      };
+      const secretArgEvents = [
+        [
+          "read_file args token",
+          {
+            callId: "rf_sec_1",
+            tool: "read_file",
+            ok: true,
+            args: { path: "src/config.ts", token: FAKE_OPENAI_SECRET },
+            output: "export const enabled = true;\n",
+          },
+        ],
+        [
+          "grep_search args query",
+          {
+            callId: "gs_sec_1",
+            tool: "grep_search",
+            ok: true,
+            args: { query: FAKE_GITHUB_SECRET, path: "src" },
+            output: "src/auth.ts:12: matched\n",
+          },
+        ],
+        [
+          "search args query",
+          {
+            callId: "srch_sec_1",
+            tool: "search",
+            ok: true,
+            args: { query: `bearer=${FAKE_OPENAI_SECRET}` },
+            output: "1 result found",
+          },
+        ],
+      ] as const;
+
+      // Direct Store
+      for (const [label, ev] of secretArgEvents) {
+        for (const allowUntrustedContent of [false, true]) {
+          let caught: unknown;
+          try {
+            ingestToolArtifacts(store, graphId, [cleanReadEvent, ev], { allowUntrustedContent });
+          } catch (err) {
+            caught = err;
+          }
+          assert.ok(caught instanceof SecurityGuardError, `store ${label} allowUntrusted=${allowUntrustedContent}`);
+          assert.equal(caught.code, "SECRET_DETECTED");
+          assert.equal(caught.statusCode, 400);
+          assertNoSecretLeak(
+            `${caught.message} ${caught.stack ?? ""} ${JSON.stringify(caught)}`,
+            `store ${label} allowUntrusted=${allowUntrustedContent}`,
+          );
+          assert.equal(store.listAllNodesRaw(graphId).length, 0, `store ${label} atomic rollback`);
+        }
+      }
+
+      const stdio = new StdioJsonRpcClient(store);
+      try {
+        for (const [idx, [label, ev]] of secretArgEvents.entries()) {
+          for (const extra of [
+            { prune: true },
+            { prune: true, allowUntrustedContent: true },
+            { prune: true, responseMode: "slim" },
+          ]) {
+            const batch = [cleanReadEvent, ev];
+            const tag = `${label} ${JSON.stringify(extra)}`;
+
+            // REST POST /ingest-artifacts
+            const httpRes = await httpJson(`${baseUrl}/v1/graphs/${graphId}/ingest-artifacts`, {
+              method: "POST",
+              headers: JSON_HEADERS,
+              body: JSON.stringify({ events: batch, ...extra }),
+            });
+            assert.equal(httpRes.status, 400, `REST ${tag}: status`);
+            assert.equal(httpRes.body.ok, false, `REST ${tag}: ok`);
+            assert.equal((httpRes.body.error as Json).code, "SECRET_DETECTED", `REST ${tag}: code`);
+            assert.equal(httpRes.body.pruned, undefined, `REST ${tag}: must not return pruned payload`);
+            assertNoSecretLeak(httpRes.raw, `REST ${tag}`);
+            assert.equal(store.listAllNodesRaw(graphId).length, 0, `REST ${tag}: atomic rollback`);
+
+            // stdio MCP cg_ingest_artifacts
+            const stdioRes = await stdioMcpCallRaw(
+              stdio,
+              "cg_ingest_artifacts",
+              { graphId, events: batch, ...extra },
+              `stdio-art-${idx}-${extra.allowUntrustedContent ? "u" : extra.responseMode ?? "d"}`,
+            );
+            assert.equal(stdioRes.isError, true, `stdio MCP ${tag}: isError`);
+            assert.equal(stdioRes.parsed.ok, false, `stdio MCP ${tag}: ok`);
+            assert.equal(stdioRes.parsed.code, "SECRET_DETECTED", `stdio MCP ${tag}: code`);
+            assert.equal(stdioRes.parsed.pruned, undefined, `stdio MCP ${tag}: must not return pruned payload`);
+            assertNoSecretLeak(stdioRes.raw, `stdio MCP ${tag}`);
+            assert.equal(store.listAllNodesRaw(graphId).length, 0, `stdio MCP ${tag}: atomic rollback`);
+
+            // Streamable HTTP /mcp cg_ingest_artifacts
+            const httpMcpRes = await httpMcpCallRaw(
+              baseUrl,
+              "cg_ingest_artifacts",
+              { graphId, events: batch, ...extra },
+              `http-art-${idx}-${extra.allowUntrustedContent ? "u" : extra.responseMode ?? "d"}`,
+            );
+            assert.equal(httpMcpRes.isError, true, `Streamable HTTP MCP ${tag}: isError`);
+            assert.equal(httpMcpRes.parsed.ok, false, `Streamable HTTP MCP ${tag}: ok`);
+            assert.equal(httpMcpRes.parsed.code, "SECRET_DETECTED", `Streamable HTTP MCP ${tag}: code`);
+            assert.equal(httpMcpRes.parsed.pruned, undefined, `Streamable HTTP MCP ${tag}: must not return pruned payload`);
+            assertNoSecretLeak(httpMcpRes.raw, `Streamable HTTP MCP ${tag}`);
+            assert.equal(store.listAllNodesRaw(graphId).length, 0, `Streamable HTTP MCP ${tag}: atomic rollback`);
+          }
+        }
+
+        // Positive control: clean read_file + search with prune: true succeeds across all three transports.
+        const cleanSearchEvent = {
+          callId: "srch_clean_1",
+          tool: "search",
+          ok: true,
+          args: { query: "export const clean" },
+          output: "src/clean.ts:1: export const clean = 1;",
+        };
+        const okRest = await httpJson(`${baseUrl}/v1/graphs/${graphId}/ingest-artifacts`, {
+          method: "POST",
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ events: [cleanReadEvent, cleanSearchEvent], prune: true }),
+        });
+        assert.equal(okRest.status, 200);
+        assert.equal(okRest.body.ok, true);
+        assert.ok(okRest.body.pruned && typeof okRest.body.pruned === "object");
+
+        const okStdio = await stdioMcpCallRaw(
+          stdio,
+          "cg_ingest_artifacts",
+          {
+            graphId,
+            events: [
+              { ...cleanReadEvent, callId: "rf_clean_stdio", args: { path: "src/clean-stdio.ts" } },
+              cleanSearchEvent,
+            ],
+            prune: true,
+          },
+          "stdio-art-clean",
+        );
+        assert.equal(okStdio.isError, false);
+        assert.ok(okStdio.parsed.pruned && typeof okStdio.parsed.pruned === "object");
+
+        const okHttpMcp = await httpMcpCallRaw(
+          baseUrl,
+          "cg_ingest_artifacts",
+          {
+            graphId,
+            events: [
+              { ...cleanReadEvent, callId: "rf_clean_http", args: { path: "src/clean-http.ts" } },
+              cleanSearchEvent,
+            ],
+            prune: true,
+          },
+          "http-art-clean",
+        );
+        assert.equal(okHttpMcp.isError, false);
+        assert.ok(okHttpMcp.parsed.pruned && typeof okHttpMcp.parsed.pruned === "object");
+      } finally {
+        stdio.stop();
+      }
+
+      assertNoSecretLeak(store.listAllNodesRaw(graphId), "art_args_secret raw db");
     });
   });
 });

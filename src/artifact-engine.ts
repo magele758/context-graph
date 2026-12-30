@@ -1419,15 +1419,8 @@ function ingestToolArtifactsInTx(
         ? { ...rawEvent, machineId: opts.machineId }
         : rawEvent;
     const c = classifyToolEvent(effectiveEvent);
-    const toolName = (rawEvent.tool ?? "").trim().toLowerCase();
-    const scanArgs =
-      c.family === "command" ||
-      COMMAND_TOOLS.has(toolName) ||
-      FULL_WRITE_TOOLS.has(toolName) ||
-      PARTIAL_EDIT_TOOLS.has(toolName) ||
-      DELETE_FILE_TOOLS.has(toolName);
     const securityGuard = assertSafeWriteContent(
-      { output: rawEvent.output, ...(scanArgs ? { args: rawEvent.args } : {}) },
+      { output: rawEvent.output, args: rawEvent.args },
       { allowUntrustedContent },
     );
     if (c.family === "other" || !c.resourceKey) {
