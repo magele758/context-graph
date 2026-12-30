@@ -18,8 +18,8 @@ npm run benchmark
 
 | 维度 | 本项目 | 常见替代方案 / 旧工作流 |
 | --- | --- | --- |
-| 同一文件改过很多版，还要守住开头的约束 | 旧快照自动藏起。40% 预算下约束召回 100%，最新状态准确率 100%，过期词占比 0%，前缀命中 66.6%，费用指数 47.2 | 砍掉最早几条消息会把开头约束一起丢掉（约束召回 0%）。向量检索会把同一文件的多个版本一起召回（过期词 70%，前缀命中 1.9%） |
-| 对话很短，全文放得进窗口 | 多一次编译，前缀命中停在 66.6% | 直接保留全文更合适：前缀命中 94.1%，费用指数 36.4。代价是超预算，最新状态准确率 0%，过期词 46.9% |
+| 同一文件改过很多版，还要守住开头的约束 | 旧快照自动藏起。40% 预算下约束召回 100%，最新状态准确率 100%，过期词占比 0%，前缀命中 65.5%，费用指数 50.2 | 砍掉最早几条消息会把开头约束一起丢掉（约束召回 0%）。向量检索会把同一文件的多个版本一起召回（过期词 70%，前缀命中 1.9%） |
+| 对话很短，全文放得进窗口 | 多一次编译，前缀命中停在 65.5% | 直接保留全文更合适：前缀命中 94.1%，费用指数 36.4。代价是超预算，最新状态准确率 0%，过期词 46.9% |
 | 已经在用外部记忆服务，且不在乎前缀对齐 | 本地数据库，不为托管记忆而设计 | 继续用那家服务更省事 |
 
 ## 不适用边界（When Not to Use）
@@ -27,13 +27,13 @@ npm run benchmark
 - 不适合从来不会反复改同一份文件的短聊天：保留全文或滑动窗口更简单。
 - 不适合必须把每一版旧代码同时摆在上下文里对照的人：被新版取代的快照会主动藏起来。
 - 不适合 Node.js 低于 23.6 的环境：运行时只用内置模块，没有可降级的安装包。
-- 已知限制：仓库记录的前缀命中是 66.6%（40% 预算），不是更高的宣传数字。相对「不走缓存的线性全文」，文档里的累计费用约为那份账单的 19.8%。已经吃满缓存的全文策略费用指数更低（36.4），但会超预算并带着过期快照。缓存按 0.1 倍计价是这套基准的计价模型，不是厂商承诺。
+- 已知限制：仓库记录的前缀命中是 65.5%（40% 预算），不是更高的宣传数字。相对「不走缓存的线性全文」，文档里的累计费用约为那份账单的 21.1%。已经吃满缓存的全文策略费用指数更低（36.4），但会超预算并带着过期快照。缓存按 0.1 倍计价是这套基准的计价模型，不是厂商承诺。
 
 ## 实机演示与验证
 
 仓库没有截图。60 秒体验就是上面的 `npm run benchmark`（真实脚本：`node src/cli.ts benchmark`）。也可以 `npm run demo`。
 
-对照下文基准表和 `docs/EVALUATION.md`：40% 预算（3235 / 全文 8088 token）时，双区编译 3062 token、约束召回 100%、最新状态 100%、过期词 0%、前缀命中 66.6%、费用指数 47.2。请在本机重跑 benchmark 核对。
+对照下文基准表和 `docs/EVALUATION.md`：40% 预算（3235 / 全文 8088 token）时，双区编译 3223 token、约束召回 100%、最新状态 100%、过期词 0%、前缀命中 65.5%、费用指数 50.2。请在本机重跑 benchmark 核对。
 
 桥接尖刀：`context-graph`
 
@@ -80,7 +80,7 @@ Reproduce locally in `< 0.2s` via `npm run benchmark` (`40%` token budget = `3,2
 | `linear_full` | NO (Over) | 8088 / 3235 | 100.0% | 0.0% | 46.9% | 94.1% | **36.4** (20957 tok) |
 | `linear_sliding_window` | YES | 2970 / 3235 | 0.0% | 66.7% | 19.0% | 31.6% | **100.0** (57532 tok) |
 | `naive_vector_rag` | YES | 3225 / 3235 | 0.0% | 0.0% | 70.0% | 1.9% | **142.4** (81919 tok) |
-| **`context_graph_two_zone`** | **YES** | **3062 / 3235** | **100.0%** | **100.0%** | **0.0%** | **66.6%** | **47.2** (27132 tok) |
+| **`context_graph_two_zone`** | **YES** | **3223 / 3235** | **100.0%** | **100.0%** | **0.0%** | **65.5%** | **50.2** (28866 tok) |
 
 See [`docs/RESEARCH.md`](./docs/RESEARCH.md) for theoretical proofs and [`docs/EVALUATION.md`](./docs/EVALUATION.md) for sensitivity sweeps and `@ppeng/agent-loop` integration patterns.
 
@@ -132,6 +132,7 @@ Limits to know before relying on it:
 - `viewerScopes` is declared by the caller. It is a view filter, not authentication.
 - Merge detects conflicts only for forked nodes edited in place. A new child node with the same `resourceKey` supersedes the parent head, even if the parent changed after the fork (authority guard still applies).
 - Timeline queries compare timestamps as parsed instants, so equivalent offsets match. HTTP and MCP still canonicalise accepted timestamps to UTC.
+- `(graph_id, id)` primary keys and `(graph_id, resource_key)` version numbers are graph-wide monotonic identifiers (not secret). Duplicate explicit IDs or version increments therefore reflect graph-wide allocation; node content, edges, summaries, and references remain strictly hidden by ACLs.
 
 ---
 
