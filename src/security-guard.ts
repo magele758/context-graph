@@ -276,6 +276,7 @@ interface QueueItem {
   value: unknown;
   field: string;
   depth: number;
+  jsonKey: string;
 }
 
 function inspectKey(
@@ -306,13 +307,14 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
 
   let truncated = false;
   const visited = new Set<object>();
-  const queue: QueueItem[] = [{ value: fields, field: "", depth: 0 }];
+  const queue: QueueItem[] = [{ value: fields, field: "", depth: 0, jsonKey: "" }];
 
   const inspectToJson = (
     obj: object,
     toJsonFn: Function,
     field: string,
     depth: number,
+    jsonKey: string,
   ): void => {
     if (depth >= MAX_DEPTH || visited.size >= MAX_VISITED) {
       truncated = true;
@@ -321,17 +323,17 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
     visited.add(obj);
     let jsonResult: unknown;
     try {
-      jsonResult = toJsonFn.call(obj);
+      jsonResult = toJsonFn.call(obj, jsonKey);
     } catch {
       truncated = true;
       return;
     }
-    queue.push({ value: jsonResult, field, depth: depth + 1 });
+    queue.push({ value: jsonResult, field, depth: depth + 1, jsonKey });
   };
 
   let head = 0;
   while (head < queue.length) {
-    const { value, field, depth } = queue[head++];
+    const { value, field, depth, jsonKey } = queue[head++];
 
     if (typeof value === "string") {
       secretFindings.push(...detectSecrets(value, field));
@@ -400,12 +402,12 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
       if (typeof toJsonFn === "function") {
         let jsonResult: unknown;
         try {
-          jsonResult = toJsonFn.call(value);
+          jsonResult = toJsonFn.call(value, jsonKey);
         } catch {
           truncated = true;
         }
         if (jsonResult !== undefined) {
-          queue.push({ value: jsonResult, field, depth: depth + 1 });
+          queue.push({ value: jsonResult, field, depth: depth + 1, jsonKey });
         }
       }
 
@@ -423,6 +425,7 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
           value: childValue,
           field: joinKeyField(field, key, keyMatched),
           depth: depth + 1,
+          jsonKey: key,
         });
       }
       continue;
@@ -449,13 +452,21 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
       }
 
       if (typeof toJsonFn === "function") {
-        inspectToJson(value, toJsonFn, field, depth);
+        inspectToJson(value, toJsonFn, field, depth, jsonKey);
         continue;
       }
 
       let keys: string[];
+      let arrayLength: number;
       try {
-        keys = Object.keys(value);
+        keys = Object.getOwnPropertyNames(value).filter((key) => key !== "length");
+        const rawLength = (value as unknown as ArrayLike<unknown>).length;
+        arrayLength = typeof rawLength === "number" ? rawLength : 0;
+        if (arrayLength > MAX_VISITED && Object.getPrototypeOf(value) !== Array.prototype) {
+          // A huge array with a non-standard prototype could hide inherited indices that
+          // JSON.stringify would visit; fail closed instead of scanning or skipping them.
+          truncated = true;
+        }
       } catch {
         truncated = true;
         visited.add(value);
@@ -471,6 +482,20 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
 
       visited.add(value);
       const record = value as unknown as Record<string, unknown>;
+      const ownKeys = new Set(keys);
+      if (arrayLength <= MAX_VISITED) {
+        try {
+          for (let index = 0; index < arrayLength; index += 1) {
+            const indexKey = String(index);
+            if (!ownKeys.has(indexKey) && index in value) {
+              keys.push(indexKey);
+              ownKeys.add(indexKey);
+            }
+          }
+        } catch {
+          truncated = true;
+        }
+      }
       for (const key of keys) {
         let childField: string;
         if (ARRAY_INDEX_PATTERN.test(key)) {
@@ -486,7 +511,7 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
           truncated = true;
           continue;
         }
-        queue.push({ value: childValue, field: childField, depth: depth + 1 });
+        queue.push({ value: childValue, field: childField, depth: depth + 1, jsonKey: key });
       }
       continue;
     }
@@ -525,7 +550,7 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
     }
 
     if (typeof toJsonFn === "function") {
-      inspectToJson(value, toJsonFn, field, depth);
+      inspectToJson(value, toJsonFn, field, depth, jsonKey);
       continue;
     }
 
@@ -552,6 +577,7 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
         value: childValue,
         field: joinKeyField(field, key, keyMatched),
         depth: depth + 1,
+        jsonKey: key,
       });
     }
   }
