@@ -735,7 +735,7 @@ export class GraphStore {
 
   /** Read-only node expand. Does not write tokens, status, or frozen bytes. */
   expandNode(graphId: string, nodeId: string, opts?: ExpandNodeOptions): ExpandedNode {
-    const node = this.getNode(graphId, nodeId, opts ?? {});
+    const node = this.requireVisibleNodeRaw(graphId, nodeId, opts?.viewerScopes);
     return {
       nodeId: node.id,
       content: node.content,
@@ -747,13 +747,21 @@ export class GraphStore {
 
   /** Direct lookup retains its legacy behavior unless ACL options are supplied. */
   getNode(graphId: string, nodeId: string, opts?: ExpandNodeOptions): GraphNode {
+    if (opts === undefined) return this.getNodeRaw(graphId, nodeId);
+    return this.requireVisibleNodeRaw(graphId, nodeId, opts.viewerScopes);
+  }
+
+  private requireVisibleNodeRaw(
+    graphId: string,
+    nodeId: string,
+    viewerScopes?: readonly string[],
+    policy = this.getEffectiveAclPolicy(),
+  ): GraphNode {
     const node = this.getNodeRaw(graphId, nodeId);
-    if (opts === undefined) return node;
-    const policy = this.getEffectiveAclPolicy();
-    if (!isNodeVisibleToScopes(node, opts.viewerScopes, policy)) {
+    if (!isNodeVisibleToScopes(node, viewerScopes, policy)) {
       throw new NotFoundError(`Node '${nodeId}' not found in graph '${graphId}'`);
     }
-    return this.redactHiddenNodeReferences(node, opts.viewerScopes, policy);
+    return this.redactHiddenNodeReferences(node, viewerScopes, policy);
   }
 
   /** Unfiltered lookup for trusted internal callers. */
@@ -829,7 +837,7 @@ export class GraphStore {
 
   private redactHiddenNodeReferences(
     node: GraphNode,
-    viewerScopes: string[] | undefined,
+    viewerScopes: readonly string[] | undefined,
     policy: ResolvedAclPolicy,
     visibleIds?: ReadonlySet<string>,
   ): GraphNode {
@@ -883,24 +891,6 @@ export class GraphStore {
     this.db
       .prepare("UPDATE graphs SET metadata_json = ?, updated_at = ? WHERE id = ?")
       .run(JSON.stringify(meta), now, graphId);
-  }
-
-  private maxVisibleResourceVersion(
-    graphId: string,
-    resourceKey: string,
-    viewerAccess?: ViewerAccessContext,
-  ): number {
-    if (viewerAccess) {
-      const rows = this.db
-        .prepare("SELECT version, acl_scopes_json FROM nodes WHERE graph_id = ? AND resource_key = ? ORDER BY version DESC")
-        .all(graphId, resourceKey) as unknown as Array<Pick<RawNodeRow, "version" | "acl_scopes_json">>;
-      const latest = rows.find((row) => this.isRowVisible(row, viewerAccess));
-      return latest?.version ?? 0;
-    }
-    const row = this.db
-      .prepare("SELECT COALESCE(MAX(version), 0) AS version FROM nodes WHERE graph_id = ? AND resource_key = ?")
-      .get(graphId, resourceKey) as Pick<RawNodeRow, "version">;
-    return row.version;
   }
 
   private isRowVisible(row: Pick<RawNodeRow, "acl_scopes_json">, access: ViewerAccessContext): boolean {
@@ -1136,38 +1126,34 @@ export class GraphStore {
     }
 
     let resourceKey = input.resourceKey?.trim() ? input.resourceKey.trim() : null;
-    let version = 1;
     let priorActiveForResource: RawNodeRow[] = [];
     let activeHead: RawNodeRow | undefined;
     let casConflict = false;
     let authorityGuardNodes: RawNodeRow[] = [];
 
-    if (resourceKey) {
-      version = this.maxVisibleResourceVersion(graphId, resourceKey, viewerAccess) + 1;
-      if (status === "active") {
-        priorActiveForResource = this.db
-          .prepare("SELECT * FROM nodes WHERE graph_id = ? AND resource_key = ? AND status = 'active' ORDER BY seq ASC")
-          .all(graphId, resourceKey) as unknown as RawNodeRow[];
-        priorActiveForResource = priorActiveForResource.filter((row) => {
-          const candidate = { aclScopes: this.parseJsonArray(row.acl_scopes_json) as string[] };
-          return viewerAccess
-            ? isNodeVisibleToScopes(candidate, viewerAccess.viewerScopes, policy)
-            : sharesProtectedScopes(candidate, aclScopes, policy);
-        });
-        activeHead = priorActiveForResource[priorActiveForResource.length - 1];
-        if (activeHead && (input.expectedParentNodeId !== undefined || input.expectedVersion !== undefined)) {
-          casConflict =
-            (input.expectedParentNodeId !== undefined && activeHead.id !== input.expectedParentNodeId) ||
-            (input.expectedVersion !== undefined && activeHead.version !== input.expectedVersion);
-          if (casConflict && input.onConflict === "reject") {
-            throw new ConflictError(resourceKey, activeHead.id, input.expectedParentNodeId);
-          }
+    if (resourceKey && status === "active") {
+      priorActiveForResource = this.db
+        .prepare("SELECT * FROM nodes WHERE graph_id = ? AND resource_key = ? AND status = 'active' ORDER BY seq ASC")
+        .all(graphId, resourceKey) as unknown as RawNodeRow[];
+      priorActiveForResource = priorActiveForResource.filter((row) => {
+        const candidate = { aclScopes: this.parseJsonArray(row.acl_scopes_json) as string[] };
+        return viewerAccess
+          ? isNodeVisibleToScopes(candidate, viewerAccess.viewerScopes, policy)
+          : sharesProtectedScopes(candidate, aclScopes, policy);
+      });
+      activeHead = priorActiveForResource[priorActiveForResource.length - 1];
+      if (activeHead && (input.expectedParentNodeId !== undefined || input.expectedVersion !== undefined)) {
+        casConflict =
+          (input.expectedParentNodeId !== undefined && activeHead.id !== input.expectedParentNodeId) ||
+          (input.expectedVersion !== undefined && activeHead.version !== input.expectedVersion);
+        if (casConflict && input.onConflict === "reject") {
+          throw new ConflictError(resourceKey, activeHead.id, input.expectedParentNodeId);
         }
-        const incomingRank = AUTHORITY_RANK[authority] ?? 1;
-        authorityGuardNodes = priorActiveForResource.filter(
-          (row) => (AUTHORITY_RANK[row.authority ?? "agent_proposal"] ?? 1) > incomingRank,
-        );
       }
+      const incomingRank = AUTHORITY_RANK[authority] ?? 1;
+      authorityGuardNodes = priorActiveForResource.filter(
+        (row) => (AUTHORITY_RANK[row.authority ?? "agent_proposal"] ?? 1) > incomingRank,
+      );
     }
 
     let content = input.content;
@@ -1216,7 +1202,6 @@ export class GraphStore {
           // Inherit target's resourceKey when caller did not supply an explicit one
           if (!resourceKey && primary.node.resourceKey) {
             resourceKey = primary.node.resourceKey;
-            version = this.maxVisibleResourceVersion(graphId, resourceKey, viewerAccess) + 1;
           }
 
           // Assemble deduplicated replacement content, preserving any extra non-correction clauses in the incoming text
@@ -1261,6 +1246,15 @@ export class GraphStore {
     if (!internalOpts?.skipSecurityGuard && content !== input.content) {
       const guard = assertSafeWriteContent({ content }, { allowUntrustedContent: input.allowUntrustedContent });
       if (guard) attachSecurityGuard(metadata, guard);
+    }
+
+    // Allocate across all revisions of the final resource key. Head checks remain viewer-scoped.
+    let version = 1;
+    if (resourceKey) {
+      const row = this.db
+        .prepare("SELECT COALESCE(MAX(version), 0) AS version FROM nodes WHERE graph_id = ? AND resource_key = ?")
+        .get(graphId, resourceKey) as Pick<RawNodeRow, "version">;
+      version = row.version + 1;
     }
 
     // Pre-compute bumped version across correction / explicit supersede targets so stub & version stay in sync
@@ -2246,7 +2240,7 @@ export class GraphStore {
       const now = new Date().toISOString();
       for (const retractId of input.retractNodeIds ?? []) {
         if (viewerAccess) {
-          this.getNode(graphId, retractId, { viewerScopes: viewerAccess.viewerScopes });
+          this.requireVisibleNodeRaw(graphId, retractId, viewerAccess.viewerScopes, viewerAccess.policy);
         }
         const res = this.db
           .prepare(

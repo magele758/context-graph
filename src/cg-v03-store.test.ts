@@ -137,6 +137,56 @@ describe("Context Graph v0.3 GraphStore", () => {
     store.close();
   });
 
+  it("rejects stale version-only CAS after a scoped write on the same resource", () => {
+    const store = new GraphStore(":memory:", {
+      aclPolicy: { privateScopes: ["personal:private"], denyScopes: [], strictCodingAgentMode: false },
+    });
+    try {
+      const graph = store.createGraph({ name: "Scoped CAS" });
+      const resourceKey = "file:settings.json";
+      const privateHead = store.addNode(graph.id, {
+        id: "private-head",
+        kind: "artifact",
+        resourceKey,
+        content: "Private settings",
+        aclScopes: ["personal:private"],
+      });
+      const publicHead = store.addNode(graph.id, {
+        id: "public-head",
+        kind: "artifact",
+        resourceKey,
+        content: "Public settings",
+      }, { viewerScopes: ["coding:project"] });
+      const widerView = { viewerScopes: ["*"] };
+      assert.equal(privateHead.version, 1);
+      assert.equal(publicHead.version, 2);
+      assert.equal(store.getNode(graph.id, privateHead.id, widerView).status, "active");
+
+      const before = store.getRawGraphSnapshot(graph.id);
+      assert.throws(
+        () => store.addNode(graph.id, {
+          id: "stale-write",
+          kind: "artifact",
+          resourceKey,
+          content: "Stale update",
+          expectedVersion: 1,
+          onConflict: "reject",
+        }, widerView),
+        (error: unknown) => {
+          assert.ok(error instanceof ConflictError);
+          assert.equal(error.code, "CAS_CONFLICT");
+          assert.equal(error.statusCode, 409);
+          assert.equal(error.resourceKey, resourceKey);
+          assert.equal(error.actualHeadNodeId, publicHead.id);
+          return true;
+        },
+      );
+      assert.deepEqual(store.getRawGraphSnapshot(graph.id), before);
+    } finally {
+      store.close();
+    }
+  });
+
   it("resolves a conflict by superseding the loser and removing conflict edges", () => {
     const store = new GraphStore(":memory:");
     const graph = store.createGraph({ name: "resolve" });
@@ -774,13 +824,61 @@ describe("Context Graph store hardening", () => {
       };
       const result = ingestToolArtifacts(store, graph.id, [event]);
       assert.equal(result.addedNodes.length, 1);
-      assert.equal(result.addedNodes[0]!.version, 1);
+      assert.equal(result.addedNodes[0]!.version, 2);
       assert.deepEqual(result.supersededNodeIds, []);
       assert.deepEqual(result.addedEdges, []);
       const serialized = JSON.stringify(result);
       assert.ok(!serialized.includes(hidden.id));
       assert.ok(!serialized.includes(hidden.content));
       assert.deepEqual(store.getNodeRaw(graph.id, hidden.id), hidden);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("preserves higher-authority file sub-nodes when ingesting a full write", () => {
+    const store = new GraphStore(":memory:");
+    try {
+      const graph = store.createGraph({ name: "Artifact authority guard" });
+      const pinned = store.addNode(graph.id, {
+        kind: "artifact",
+        content: "Pinned edit",
+        resourceKey: "file:src/app.ts#edit",
+        authority: "human_pinned",
+      });
+      const verified = store.addNode(graph.id, {
+        kind: "artifact",
+        content: "Verified range",
+        resourceKey: "file:src/app.ts#range=1-3",
+        authority: "kb_verified",
+      });
+      const result = ingestToolArtifacts(store, graph.id, [{
+        callId: "full-write",
+        tool: "write_file",
+        args: { path: "src/app.ts", content: "export const app = 1;" },
+        ok: true,
+        output: "Written",
+      }]);
+      assert.equal(result.addedNodes.length, 1);
+      const write = result.addedNodes[0]!;
+      assert.equal(write.resourceKey, "file:src/app.ts");
+      assert.equal(result.addedEdges.length, 2);
+      assert.deepEqual(result.supersededNodeIds, []);
+      assert.deepEqual(store.listEdges(graph.id, { kind: "supersedes" }), []);
+
+      const conflicts = store.listEdges(graph.id, { kind: "conflicts_with" });
+      for (const node of [pinned, verified]) {
+        assert.equal(store.getNode(graph.id, node.id).status, "active");
+        const conflict = conflicts.find((edge) => edge.sourceId === write.id && edge.targetId === node.id);
+        assert.ok(conflict);
+        assert.deepEqual(conflict.metadata, {
+          reason: "authority_guard",
+          existingAuthority: node.authority,
+          incomingAuthority: "agent_proposal",
+          fileScopeKey: "src/app.ts",
+        });
+        assert.deepEqual(result.addedEdges.find((edge) => edge.id === conflict.id), conflict);
+      }
     } finally {
       store.close();
     }

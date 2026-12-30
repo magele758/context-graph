@@ -1283,7 +1283,7 @@ function ingestToolArtifactsInTx(
   const policy = store.getAclPolicy();
   const occupiedIds = new Set(existingNodes.map((node) => node.id));
   const visibleNodes = existingNodes.filter((node) => isNodeVisibleToScopes(node, viewerScopes, policy));
-  const visibleIds = new Set(visibleNodes.map((node) => node.id));
+  const visibleById = new Map<string, GraphNode>(visibleNodes.map((node) => [node.id, node]));
   const activeByResourceKey = new Map<string, GraphNode[]>();
   const activeFileSubNodesByScope = new Map<string, Set<string>>();
   const activeFileErrorsByScope = new Map<string, Set<string>>();
@@ -1386,6 +1386,22 @@ function ingestToolArtifactsInTx(
   ) => {
     for (const targetId of Array.from(targetIds)) {
       if (targetId === newNodeId) continue;
+      const targetNode = visibleById.get(targetId);
+      if (targetNode?.authority === "human_pinned" || targetNode?.authority === "kb_verified") {
+        const edge = store.addEdge(graphId, {
+          sourceId: newNodeId,
+          targetId,
+          kind: "conflicts_with",
+          metadata: {
+            reason: "authority_guard",
+            existingAuthority: targetNode.authority,
+            incomingAuthority: "agent_proposal",
+            fileScopeKey,
+          },
+        }, addNodeOpts);
+        addedEdges.push(edge);
+        continue;
+      }
       const edge = store.addEdge(graphId, {
         sourceId: newNodeId,
         targetId,
@@ -1422,10 +1438,10 @@ function ingestToolArtifactsInTx(
     const eventId = buildDeterministicEventNodeId(graphId, c);
     let nodeId = eventId;
     // A hidden row can reserve an ID without counting as an ingested event in this view.
-    for (let collision = 1; occupiedIds.has(nodeId) && !visibleIds.has(nodeId); collision++) {
+    for (let collision = 1; occupiedIds.has(nodeId) && !visibleById.has(nodeId); collision++) {
       nodeId = deterministicId("art", `${eventId}:${collision}`);
     }
-    if (visibleIds.has(nodeId)) {
+    if (visibleById.has(nodeId)) {
       skippedCount++;
       continue;
     }
@@ -1441,7 +1457,7 @@ function ingestToolArtifactsInTx(
     const recordAddedNode = (node: GraphNode) => {
       for (const prior of priorSameKey) recordSupersession(prior.id, node.id);
       occupiedIds.add(node.id);
-      visibleIds.add(node.id);
+      visibleById.set(node.id, node);
       registerActiveNode(node);
       addedNodes.push(node);
     };
@@ -1663,7 +1679,7 @@ function ingestToolArtifactsInTx(
 
       recordAddedNode(node);
 
-      // Server-native cross-compaction cleanup: supersede any prior active #edit & #range=... sub-nodes
+      // Reconcile prior active #edit and #range=... sub-nodes with the full snapshot.
       const subNodes = activeFileSubNodesByScope.get(scopeKey);
       if (subNodes && subNodes.size > 0) {
         supersedeIdsByEdge(node.id, subNodes, "full_snapshot_supersedes_subnode", scopeKey);
