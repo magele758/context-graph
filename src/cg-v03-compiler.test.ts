@@ -13,6 +13,37 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function withMockNow<T>(
+  initialMs: number,
+  fn: (advanceMs: (deltaMs: number) => void) => Promise<T>,
+): Promise<T> {
+  const RealDate = globalThis.Date;
+  let nowMs = initialMs;
+  const MockDate = new Proxy(RealDate, {
+    construct(target, argArray, newTarget) {
+      if (argArray.length === 0) {
+        return new target(nowMs);
+      }
+      return Reflect.construct(target, argArray, newTarget);
+    },
+    apply() {
+      return new RealDate(nowMs).toString();
+    },
+    get(target, prop, receiver) {
+      if (prop === "now") return () => nowMs;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  globalThis.Date = MockDate;
+  try {
+    return await fn((deltaMs: number) => {
+      nowMs += deltaMs;
+    });
+  } finally {
+    globalThis.Date = RealDate;
+  }
+}
+
 function zone1Section(promptText: string): string {
   const start = promptText.indexOf("<zone_1_stable_prefix>");
   const endTag = "</zone_1_stable_prefix>";
@@ -1813,7 +1844,7 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
     }
   });
 
-  it("13. filters live TTL-expired nodes in both formats, evicts expired frozen Zone 1 nodes while preserving superseded spine, and validates asOfValidTime TTL boundaries", async () => {
+  it("13. filters live TTL-expired nodes in both formats, excludes expired TTL Zone 1 nodes without freezing them while preserving superseded spine, and validates asOfValidTime TTL boundaries", async () => {
     const restoreEnv = saveAndClearAclEnv();
     const stores: GraphStore[] = [];
 
@@ -1957,7 +1988,7 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
         allowExcludedIds: true,
       });
 
-      // 13b. Live TTL expiration evicts expired frozen Zone 1 node while preserving superseded frozen Zone 1 spine
+      // 13b. Live TTL expiration excludes expired TTL Zone 1 node without freezing it while preserving superseded frozen Zone 1 spine
       const gZ1 = store.createGraph({ name: "zone1-ttl-vs-superseded", defaultBudget: 1200 });
       store.addNode(gZ1.id, {
         id: "z1_keep",
@@ -1983,7 +2014,7 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
       const live1 = compileContext(store, { graphId: gZ1.id, maxTokens: 1200 });
       assert.ok(live1.zone1Nodes.some((n) => n.id === "z1_ttl"));
       assert.ok(live1.promptText.includes("Z1_TTL_RULE"));
-      assert.ok(store.getNode(gZ1.id, "z1_ttl").frozenRender !== null);
+      assert.equal(store.getNode(gZ1.id, "z1_ttl").frozenRender, null);
       assert.ok(store.getNode(gZ1.id, "z1_rev_v1").frozenRender !== null);
 
       store.addNode(gZ1.id, {
@@ -2123,6 +2154,182 @@ describe("Context Graph v0.3 Compiler — Pre-PPR ACL & Bi-Temporal Compilation"
         }
         assert.equal(atDayEndUtc.promptText, atDayEndTz.promptText);
       }
+    } finally {
+      for (const s of stores) s.close();
+      restoreEnv();
+    }
+  });
+
+  it("14. never freezes TTL or explicit-validTo Zone 1 nodes so superseded expired nodes never remain in live promptText", async () => {
+    const restoreEnv = saveAndClearAclEnv();
+    const stores: GraphStore[] = [];
+
+    try {
+      await withMockNow(Date.parse("2026-01-01T00:00:00.000Z"), async (advanceMs) => {
+        const store = new GraphStore(":memory:");
+        stores.push(store);
+
+        // Scenario A: TTL pinned Zone 1 node superseded BEFORE expiry
+        const g = store.createGraph({ name: "ttl-z1-superseded-before-expiry", defaultBudget: 1200 });
+        store.addNode(g.id, {
+          id: "z1_perm",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:perm",
+          content: "Z1_PERM_V1: permanent baseline directive.",
+        });
+        const z1TempV1 = store.addNode(g.id, {
+          id: "z1_temp_v1",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:temp",
+          ttlSeconds: 30,
+          content: "Z1_TEMP_V1_EPHEMERAL: temporary directive.",
+        });
+        assert.ok(z1TempV1.validTo !== null);
+
+        const live1 = compileContext(store, { graphId: g.id, maxTokens: 1200 });
+        assert.ok(live1.zone1Nodes.some((n) => n.id === "z1_temp_v1"));
+        assert.ok(live1.promptText.includes("Z1_TEMP_V1_EPHEMERAL"));
+        assert.equal(store.getNodeRaw(g.id, "z1_temp_v1").frozenRender, null);
+        assert.ok(store.getNodeRaw(g.id, "z1_perm").frozenRender !== null);
+        assertPartitionInvariant(live1);
+
+        // Advance 5s (still before 30s expiry) and supersede z1_temp_v1 with a permanent node
+        advanceMs(5_000);
+        store.addNode(g.id, {
+          id: "z1_temp_v2",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:temp",
+          content: "Z1_TEMP_V2_PERMANENT: replacement directive.",
+        });
+        const tempV1Superseded = store.getNodeRaw(g.id, "z1_temp_v1");
+        assert.equal(tempV1Superseded.status, "superseded");
+        assert.equal(tempV1Superseded.supersededBy, "z1_temp_v2");
+
+        const live2 = compileContext(store, { graphId: g.id, maxTokens: 1200 });
+        assert.ok(live2.promptText.includes("Z1_TEMP_V2_PERMANENT"));
+        assert.ok(!live2.promptText.includes('<revision of="z1_temp_v1"'));
+        assertNoLeakage(live2, ["Z1_TEMP_V1_EPHEMERAL"], ["z1_temp_v1"], { allowExcludedIds: true });
+        assert.equal(store.getNodeRaw(g.id, "z1_temp_v1").frozenRender, null);
+        assert.ok(store.getNodeRaw(g.id, "z1_temp_v2").frozenRender !== null);
+        assert.deepEqual(
+          live2.zone1Nodes.map((n) => n.id),
+          ["z1_perm", "z1_temp_v2"],
+        );
+        assertPartitionInvariant(live2);
+
+        // Advance past z1_temp_v1.validTo (+60s total)
+        advanceMs(55_000);
+        assert.ok(Date.now() > Date.parse(z1TempV1.validTo!));
+
+        const live3 = compileContext(store, { graphId: g.id, maxTokens: 1200 });
+        assert.ok(!live3.promptText.includes("Z1_TEMP_V1_EPHEMERAL"));
+        assert.ok(!zone1Section(live3.promptText).includes("z1_temp_v1"));
+        assertNoLeakage(live3, ["Z1_TEMP_V1_EPHEMERAL"], ["z1_temp_v1"], { allowExcludedIds: true });
+        assert.ok(live3.promptText.includes("Z1_PERM_V1"));
+        assert.ok(live3.promptText.includes("Z1_TEMP_V2_PERMANENT"));
+        assert.ok(store.getNodeRaw(g.id, "z1_perm").frozenRender !== null);
+        assert.ok(store.getNodeRaw(g.id, "z1_temp_v2").frozenRender !== null);
+        assert.deepEqual(
+          live3.zone1Nodes.map((n) => n.id),
+          ["z1_perm", "z1_temp_v2"],
+        );
+        assertPartitionInvariant(live3);
+        assert.equal(live3.kvCache.prefixCachedTokens, live2.kvCache.totalTokens);
+
+        // Scenario C: Permanent Zone 1 node z1_perm superseded after freeze by z1_perm_v2
+        store.addNode(g.id, {
+          id: "z1_perm_v2",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:perm",
+          content: "Z1_PERM_V2: updated permanent baseline directive.",
+        });
+        const permSuperseded = store.getNodeRaw(g.id, "z1_perm");
+        assert.equal(permSuperseded.status, "superseded");
+        assert.equal(permSuperseded.supersededBy, "z1_perm_v2");
+        assert.ok(permSuperseded.frozenRender !== null);
+
+        const live4 = compileContext(store, { graphId: g.id, maxTokens: 1200 });
+        const z1Prefix4 = zone1Section(live4.promptText);
+        assert.equal(
+          z1Prefix4,
+          zone1Section(live3.promptText),
+          "frozen permanent Zone 1 spine must stay byte-identical across supersession",
+        );
+        assert.ok(z1Prefix4.includes("Z1_PERM_V1"));
+        assert.ok(live4.promptText.includes('<revision of="z1_perm" v="2">'));
+        assert.ok(live4.promptText.includes("Z1_PERM_V2"));
+        assert.ok(
+          store.getNodeRaw(g.id, "z1_perm_v2").frozenRender?.startsWith('<revision of="z1_perm" v="2">'),
+        );
+        assert.deepEqual(
+          live4.zone1Nodes.map((n) => n.id),
+          ["z1_temp_v2", "z1_perm_v2"],
+        );
+        assert.ok(
+          live4.excludedNodes.some(
+            (e) => e.id === "z1_perm" && e.reason === "superseded" && e.supersededBy === "z1_perm_v2",
+          ),
+        );
+        assert.ok(live4.kvCache.prefixCachedTokens >= live3.kvCache.zone1Tokens);
+        assertPartitionInvariant(live4);
+
+        // Scenario B: Explicit validTo without ttlSeconds on a pinned Zone 1 node
+        const gExp = store.createGraph({ name: "explicit-valid-to-z1-superseded", defaultBudget: 1200 });
+        const explicitValidTo = new Date(Date.now() + 60_000).toISOString();
+        const expV1 = store.addNode(gExp.id, {
+          id: "z1_exp_v1",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:explicit-ttl",
+          validTo: explicitValidTo,
+          content: "Z1_EXP_V1_BOUNDED: explicit validTo directive.",
+        });
+        assert.equal(expV1.validTo, explicitValidTo);
+
+        const expLive1 = compileContext(store, { graphId: gExp.id, maxTokens: 1200 });
+        assert.ok(expLive1.zone1Nodes.some((n) => n.id === "z1_exp_v1"));
+        assert.ok(expLive1.promptText.includes("Z1_EXP_V1_BOUNDED"));
+        assert.equal(store.getNodeRaw(gExp.id, "z1_exp_v1").frozenRender, null);
+        assertPartitionInvariant(expLive1);
+
+        advanceMs(10_000);
+        store.addNode(gExp.id, {
+          id: "z1_exp_v2",
+          kind: "constraint",
+          tier: "pinned_prefix",
+          resourceKey: "policy:explicit-ttl",
+          content: "Z1_EXP_V2_PERMANENT: replacement permanent directive.",
+        });
+        const expV1Superseded = store.getNodeRaw(gExp.id, "z1_exp_v1");
+        assert.equal(expV1Superseded.status, "superseded");
+        assert.equal(expV1Superseded.supersededBy, "z1_exp_v2");
+        assert.equal(expV1Superseded.frozenRender, null);
+
+        const expLive2 = compileContext(store, { graphId: gExp.id, maxTokens: 1200 });
+        assert.ok(expLive2.promptText.includes("Z1_EXP_V2_PERMANENT"));
+        assert.ok(!expLive2.promptText.includes('<revision of="z1_exp_v1"'));
+        assertNoLeakage(expLive2, ["Z1_EXP_V1_BOUNDED"], ["z1_exp_v1"], { allowExcludedIds: true });
+        assert.equal(store.getNodeRaw(gExp.id, "z1_exp_v1").frozenRender, null);
+        assert.ok(store.getNodeRaw(gExp.id, "z1_exp_v2").frozenRender !== null);
+        assertPartitionInvariant(expLive2);
+
+        advanceMs(60_000);
+        assert.ok(Date.now() > Date.parse(explicitValidTo));
+
+        const expLive3 = compileContext(store, { graphId: gExp.id, maxTokens: 1200 });
+        assert.ok(!expLive3.promptText.includes("Z1_EXP_V1_BOUNDED"));
+        assert.ok(!zone1Section(expLive3.promptText).includes("z1_exp_v1"));
+        assertNoLeakage(expLive3, ["Z1_EXP_V1_BOUNDED"], ["z1_exp_v1"], { allowExcludedIds: true });
+        assert.ok(expLive3.promptText.includes("Z1_EXP_V2_PERMANENT"));
+        assert.equal(store.getNodeRaw(gExp.id, "z1_exp_v1").frozenRender, null);
+        assert.ok(store.getNodeRaw(gExp.id, "z1_exp_v2").frozenRender !== null);
+        assertPartitionInvariant(expLive3);
+        assert.equal(expLive3.kvCache.prefixCachedTokens, expLive2.kvCache.totalTokens);
+      });
     } finally {
       for (const s of stores) s.close();
       restoreEnv();

@@ -18,10 +18,11 @@ export interface SecurityGuardMetadata {
   matchedRules: string[];
 }
 
-/** Combined secret and prompt-injection findings for an inspected write payload. */
+/** Combined secret, prompt-injection, and truncation results for an inspected write payload. */
 export interface SecurityGuardInspectionResult {
   secretFindings: SecurityGuardFinding[];
   injectionFindings: SecurityGuardFinding[];
+  truncated: boolean;
 }
 
 /**
@@ -276,23 +277,39 @@ interface QueueItem {
   depth: number;
 }
 
+function inspectKey(
+  key: string,
+  parentField: string,
+  secretFindings: SecurityGuardFinding[],
+  injectionFindings: SecurityGuardFinding[],
+): boolean {
+  const keyField = parentField ? `${parentField}.<key>` : "<key>";
+  const keySecrets = detectSecrets(key, keyField);
+  const keyInjections = detectPromptInjection(key, keyField);
+  secretFindings.push(...keySecrets);
+  injectionFindings.push(...keyInjections);
+  return keySecrets.length > 0 || keyInjections.length > 0;
+}
+
 /**
- * Recursively inspect a plain-object write payload using bounded iterative BFS.
+ * Recursively inspect a plain-object write payload and its keys using bounded iterative BFS.
  */
 export function inspectWriteContent(fields: Record<string, unknown>): SecurityGuardInspectionResult {
   const secretFindings: SecurityGuardFinding[] = [];
   const injectionFindings: SecurityGuardFinding[] = [];
 
   if (!isStrictPlainObject(fields)) {
-    return { secretFindings, injectionFindings };
+    return { secretFindings, injectionFindings, truncated: false };
   }
 
+  let truncated = false;
   const visited = new Set<object>();
   visited.add(fields);
 
   const queue: QueueItem[] = [];
   for (const [key, value] of Object.entries(fields)) {
-    queue.push({ value, field: key, depth: 1 });
+    const keyMatched = inspectKey(key, "", secretFindings, injectionFindings);
+    queue.push({ value, field: keyMatched ? "<key>" : key, depth: 1 });
   }
 
   let head = 0;
@@ -306,46 +323,80 @@ export function inspectWriteContent(fields: Record<string, unknown>): SecurityGu
     }
 
     if (Array.isArray(value)) {
-      if (visited.has(value) || depth >= MAX_DEPTH || visited.size >= MAX_VISITED) {
+      if (visited.has(value)) {
+        continue;
+      }
+      if (depth >= MAX_DEPTH || visited.size >= MAX_VISITED) {
+        if (Object.keys(value).length > 0) {
+          truncated = true;
+        }
         continue;
       }
       visited.add(value);
       const record = value as unknown as Record<string, unknown>;
       for (const key of Object.keys(value)) {
-        const childField = ARRAY_INDEX_PATTERN.test(key) ? `${field}[${key}]` : `${field}.${key}`;
+        const isIndex = ARRAY_INDEX_PATTERN.test(key);
+        let childField: string;
+        if (isIndex) {
+          childField = `${field}[${key}]`;
+        } else {
+          const keyMatched = inspectKey(key, field, secretFindings, injectionFindings);
+          const safeKey = keyMatched ? "<key>" : key;
+          childField = `${field}.${safeKey}`;
+        }
         queue.push({ value: record[key], field: childField, depth: depth + 1 });
       }
       continue;
     }
 
     if (isStrictPlainObject(value)) {
-      if (visited.has(value) || depth >= MAX_DEPTH || visited.size >= MAX_VISITED) {
+      if (visited.has(value)) {
+        continue;
+      }
+      if (depth >= MAX_DEPTH || visited.size >= MAX_VISITED) {
+        if (Object.keys(value).length > 0) {
+          truncated = true;
+        }
         continue;
       }
       visited.add(value);
       for (const [key, childValue] of Object.entries(value)) {
-        queue.push({ value: childValue, field: `${field}.${key}`, depth: depth + 1 });
+        const keyMatched = inspectKey(key, field, secretFindings, injectionFindings);
+        queue.push({
+          value: childValue,
+          field: keyMatched ? `${field}.<key>` : `${field}.${key}`,
+          depth: depth + 1,
+        });
       }
     }
   }
 
-  return { secretFindings, injectionFindings };
+  return { secretFindings, injectionFindings, truncated };
 }
 
 /**
  * Enforce security guard rules on a write payload.
  * Plaintext secrets always throw regardless of `allowUntrustedContent`.
+ * Truncated inspections fail closed with `VALIDATION_ERROR` regardless of `allowUntrustedContent`.
  * Prompt injections throw unless `allowUntrustedContent === true`, in which case metadata is returned.
  */
 export function assertSafeWriteContent(
   fields: Record<string, unknown>,
   options?: { allowUntrustedContent?: boolean },
 ): SecurityGuardMetadata | undefined {
-  const { secretFindings, injectionFindings } = inspectWriteContent(fields);
+  const { secretFindings, injectionFindings, truncated } = inspectWriteContent(fields);
 
   if (secretFindings.length > 0) {
     const ruleIds = Array.from(new Set(secretFindings.map((finding) => finding.ruleId))).sort();
     throw new SecurityGuardError("SECRET_DETECTED", secretFindings[0].category, ruleIds);
+  }
+
+  if (truncated) {
+    throw new ContextGraphError(
+      "Write rejected by security guard: payload exceeds maximum metadata nesting depth or traversal limit for safety inspection",
+      "VALIDATION_ERROR",
+      400,
+    );
   }
 
   if (injectionFindings.length > 0) {

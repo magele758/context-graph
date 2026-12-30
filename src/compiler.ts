@@ -311,7 +311,8 @@ function planZone1Blocks(args: {
       placement: revOf ? "outside" : "inside",
       emitEntry: true,
     });
-    if (args.useFrozenPrefix && !node.frozenRender) {
+    // Temporary Zone 1 nodes (explicit validTo/TTL) must never freeze into immutable prefix.
+    if (args.useFrozenPrefix && !node.frozenRender && node.validTo === null) {
       freezeWrites.push({ id: node.id, text: renderedText });
     }
   }
